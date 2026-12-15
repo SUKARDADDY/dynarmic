@@ -773,8 +773,11 @@ private:
                 lock.unlock();
             }
 
-            timespec t0;
+            timespec t0, c0{};
             clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (count) {
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+            }
 
             // JIT Compile (unlocked when shared): MemoryReadCode must not need the shared mutex.
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
@@ -833,7 +836,15 @@ private:
             const size_t guest_instructions = ir_block.CycleCount();
 
             if (conf.shared_translations) {
-                lock.lock();
+                if (count) {
+                    timespec l0, l1;
+                    clock_gettime(CLOCK_MONOTONIC, &l0);
+                    lock.lock();
+                    clock_gettime(CLOCK_MONOTONIC, &l1);
+                    shared->stats.translate_lock_ns += Ns(l1) - Ns(l0);
+                } else {
+                    lock.lock();
+                }
                 if (shared->invalidate_gen != gen_at_miss) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
@@ -875,7 +886,12 @@ private:
             shared->stats.blocks++;
             shared->stats.guest_instructions += guest_instructions;
             shared->stats.code_bytes += block_of_code.getCurr<const u8*>() - start_code;
-            shared->stats.translate_ns += (t1.tv_sec - t0.tv_sec) * 1000000000ull + t1.tv_nsec - t0.tv_nsec;
+            shared->stats.translate_ns += Ns(t1) - Ns(t0);
+            if (count) {
+                timespec c1;
+                clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                shared->stats.translate_cpu_ns += Ns(c1) - Ns(c0);
+            }
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
             return entrypoint;
         }
@@ -931,6 +947,7 @@ public:
         return on;
     }
     static void Count(u64& c) { __atomic_fetch_add(&c, 1, __ATOMIC_RELAXED); }
+    static u64 Ns(const timespec& t) { return static_cast<u64>(t.tv_sec) * 1000000000ull + static_cast<u64>(t.tv_nsec); }
     u64 CurrentPC() const { return jit_state.pc; }
     Jit::SharedStats& SharedStatsRef() {
         static Jit::SharedStats unshared;

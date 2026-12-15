@@ -36,7 +36,9 @@
 
 #include <csignal>
 #include <pthread.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <sys/time.h>
 #include <ucontext.h>
 
@@ -480,7 +482,11 @@ int Run(const char* path, int argc, char** argv) {
 
 // bench FILE OFFSET LEN [BLOCKS]: translation speed. Pretranslates blocks of real arm64 code (LEN bytes of FILE from
 // OFFSET, e.g. a dyld shared cache's text) from a seed every 256 bytes and every successor found, up to BLOCKS
-// (default 100000), and prints blocks, guest instructions and the time per block.
+// (default 100000), and prints blocks, the time per block and a hash of the emitted code. It translates as x86Sim does
+// (a shared cache at a fixed address, host calls through a stub page, the callbacks object at a fixed address), so the
+// code is the same in every run: a change meant to make translating faster must leave the hash as it was.
+// FILE's offset 0 is at guest 0x1c0000000, where a simulator's dyld cache text sits. LIVE=FILE.live: translate the
+// blocks a process recorded (libarm64jit's .live / .bin files, those in [OFFSET, OFFSET+LEN)) instead, as it would.
 class CodeEnv final : public A64::UserCallbacks {
 public:
     const u8* code = nullptr;
@@ -554,25 +560,35 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
         sigaction(SIGPROF, &sa, nullptr);
     }
-    FILE* f = std::fopen(path, "rb");
-    if (!f) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0 || (off & 0xfff)) {
         std::perror(path);
         return 1;
     }
-    std::vector<u8> buf(len);
-    if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0 || std::fread(buf.data(), 1, len, f) != len) {
-        std::fprintf(stderr, "short read\n");
+    void* map = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(off));  // read as needed (a cache's text is GBs)
+    close(fd);
+    if (map == MAP_FAILED) {
+        std::perror("mmap");
         return 1;
     }
-    std::fclose(f);
-    CodeEnv env;
-    env.code = buf.data();
-    env.base = 0x1'8000'0000ull + off;
+    // fixed addresses laid out as libarm64jit's code cache, FixedData and host_call_stubs; far from the stack and the
+    // mmap area, which ASLR moves around (a cache that did not get its address could not reach the stubs)
+    constexpr u64 kCodeBase = 0x200000000000ull, kCodeMb = 1024;
+    void* fixed = mmap(reinterpret_cast<void*>(kCodeBase - 0x200000), 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    void* stubs = mmap(reinterpret_cast<void*>(kCodeBase - 0x400000), 1u << 20, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (fixed == MAP_FAILED || stubs == MAP_FAILED) {
+        std::fprintf(stderr, "fixed addresses taken\n");  // the code cache falls back to anywhere, so check it too below
+        return 1;
+    }
+    static_assert(sizeof(CodeEnv) <= 0x1000 && sizeof(ExclusiveMonitor) <= 0xf000);
+    CodeEnv& env = *new (fixed) CodeEnv;
+    auto* monitor = new (static_cast<char*>(fixed) + 0x1000) ExclusiveMonitor{1};
+    env.code = static_cast<const u8*>(map);
+    env.base = 0x1'c000'0000ull + off;
     env.len = len;
-    ExclusiveMonitor monitor{1};
-    static u64 tpidr = 0, tpidrro = 0;
     A64::UserConfig conf{&env};
-    conf.global_monitor = &monitor;
+    conf.global_monitor = monitor;
+    conf.shared_translations = true;
     conf.fastmem_pointer = 0;
     conf.fastmem_address_space_bits = 47;
     conf.silently_mirror_fastmem = false;
@@ -583,17 +599,48 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
     conf.unsafe_optimizations = true;
     conf.optimizations |= OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
     conf.enable_cycle_counting = false;
-    conf.tpidr_el0 = &tpidr;
-    conf.tpidrro_el0 = &tpidrro;
+    conf.wall_clock_cntpct = true;
+    conf.link_import_stubs = true;
     conf.pinned_regs = {32, 0, 8, -1};
-    conf.code_cache_size = 1024ull << 20;
-    A64::Jit jit{conf};
+    conf.code_cache_size = kCodeMb << 20;
+    A64::Jit::SetCodeCacheAddress(kCodeBase);
+    A64::Jit::SetHostCallStubs(stubs, 1u << 20);
+    auto shared = A64::Jit::MakeSharedCode(conf);
+    if (A64::Jit::CodeCapacity(*shared) > (kCodeMb << 20) || mmap(reinterpret_cast<void*>(kCodeBase), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != MAP_FAILED) {
+        std::fprintf(stderr, "the code cache is not at %#llx\n", (unsigned long long)kCodeBase);
+        return 1;
+    }
+    static u64 tpidr = 0, tpidrro = 0;
+    A64::UserConfig tconf{&env};
+    tconf.tpidr_el0 = &tpidr;
+    tconf.tpidrro_el0 = &tpidrro;
+    A64::Jit jit{tconf, shared};
     std::vector<u64> work, succ;
     std::vector<bool> seen(len / 4);
-    for (u64 a = 0; a < len; a += 256) {
-        work.push_back(env.base + a);
+    const char* live = std::getenv("LIVE");
+    if (live) {
+        u8 uuid[16]{};
+        if (FILE* lf = std::fopen(live, "rb")) {
+            std::fseek(lf, 8, SEEK_SET);  // the cache UUID follows the 8-byte magic
+            if (std::fread(uuid, 1, 16, lf) != 16) {
+                std::fprintf(stderr, "short read\n");
+            }
+            std::fclose(lf);
+        }
+        for (u64 d : A64::Jit::ReadPersistentDescriptors(live, uuid, 0)) {
+            const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{d}}.PC();
+            if (pc >= env.base && pc < env.base + len) {
+                work.push_back(d);
+            }
+        }
+        std::reverse(work.begin(), work.end());
+        std::printf("%zu recorded blocks in range\n", work.size());
+    } else {
+        for (u64 a = 0; a < len; a += 256) {
+            work.push_back(A64::LocationDescriptor{env.base + a, FP::FPCR{0}}.UniqueHash());
+        }
+        std::reverse(work.begin(), work.end());
     }
-    std::reverse(work.begin(), work.end());
     size_t blocks = 0;
     const auto t0 = std::chrono::steady_clock::now();
     if (prof) {
@@ -601,18 +648,21 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
         setitimer(ITIMER_PROF, &it, nullptr);
     }
     while (!work.empty() && blocks < max_blocks) {
-        const u64 pc = work.back();
+        const u64 desc = work.back();
+        const u64 pc = A64::LocationDescriptor{IR::LocationDescriptor{desc}}.PC();
         work.pop_back();
-        if (pc < env.base || pc >= env.base + len || (pc & 3) || seen[(pc - env.base) / 4]) {
+        if (pc < env.base || pc >= env.base + len || (pc & 3) || (!live && seen[(pc - env.base) / 4])) {
             continue;
         }
         seen[(pc - env.base) / 4] = true;
         succ.clear();
-        if (jit.PretranslateCollect(A64::LocationDescriptor{pc, FP::FPCR{0}}.UniqueHash(), succ)) {
+        if (jit.PretranslateCollect(desc, succ)) {
             blocks++;
         }
-        for (u64 s : succ) {
-            work.push_back(A64::LocationDescriptor{IR::LocationDescriptor{s}}.PC());
+        if (!live) {
+            for (u64 s : succ) {
+                work.push_back(A64::LocationDescriptor{A64::LocationDescriptor{IR::LocationDescriptor{s}}.PC(), FP::FPCR{0}}.UniqueHash());
+            }
         }
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -629,7 +679,14 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
         }
         std::fclose(o);
     }
-    std::printf("%zu blocks in %.3f s: %.2f us per block\n", blocks, s, s * 1e6 / double(blocks ? blocks : 1));
+    const u64 code_end = A64::Jit::ChunkCodeEnd(*shared);
+    u64 h = 0xcbf29ce484222325ull;
+    const u64* w = reinterpret_cast<const u64*>(kCodeBase);
+    for (u64 i = 0; i < code_end / 8; i++) {
+        h = Mix(h, w[i]);
+    }
+    std::printf("%zu blocks in %.3f s: %.2f us per block; %llu bytes of code, hash %016llx\n", blocks, s, s * 1e6 / double(blocks ? blocks : 1),
+                (unsigned long long)code_end, (unsigned long long)h);
     return 0;
 }
 

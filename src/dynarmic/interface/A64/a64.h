@@ -40,6 +40,10 @@ public:
         std::uint64_t fastmem_faults = 0, checked_retranslations = 0;
         /// x86Sim: interpreted (UserConfig::interpret_threshold): blocks run, guest instructions run, PCs sent to translation
         std::uint64_t interp_blocks = 0, interp_insns = 0, interp_unsupported = 0;
+        /// x86Sim (X86SIM_A64_PROFILE only): of translate_ns, the translating threads' CPU time, and the time spent
+        /// waiting for the shared lock before emitting (translate_ns is wall time: a thread preempted while
+        /// translating counts too)
+        std::uint64_t translate_cpu_ns = 0, translate_lock_ns = 0;
     };
     static SharedStats GetSharedStats(const SharedCode& shared);
     /// x86Sim (X86SIM_A64_BLOCKCOUNT=1): how often the translated blocks ran, as a histogram line (empty when off)
