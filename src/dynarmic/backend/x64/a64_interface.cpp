@@ -835,13 +835,14 @@ private:
 #endif
             const size_t guest_instructions = ir_block.CycleCount();
 
+            u64 lock_ns = 0;
             if (conf.shared_translations) {
                 if (count) {
                     timespec l0, l1;
                     clock_gettime(CLOCK_MONOTONIC, &l0);
                     lock.lock();
                     clock_gettime(CLOCK_MONOTONIC, &l1);
-                    shared->stats.translate_lock_ns += Ns(l1) - Ns(l0);
+                    lock_ns = Ns(l1) - Ns(l0);
                 } else {
                     lock.lock();
                 }
@@ -891,6 +892,8 @@ private:
                 timespec c1;
                 clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
                 shared->stats.translate_cpu_ns += Ns(c1) - Ns(c0);
+                // A retry or a block another thread emitted contributes neither wall nor CPU time.
+                shared->stats.translate_lock_ns += lock_ns;
             }
             LiveBin(A64::LocationDescriptor{current_location}.PC(), guest_instructions, block_of_code.getCurr<const u8*>() - start_code);
             return entrypoint;
