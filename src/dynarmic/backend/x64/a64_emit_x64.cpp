@@ -258,7 +258,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         std::puts(IR::DumpBlock(block).c_str());
     }
     if (aot_successors) {
-        CollectSuccessors(block.GetTerminal(), *aot_successors);
+        CollectSuccessors(block.TerminalRef(), *aot_successors);
         for (const auto& inst : block) {
             if (inst.GetOpcode() == IR::Opcode::PushRSB && inst.GetArg(0).IsImmediate()) {
                 aot_successors->push_back(inst.GetArg(0).GetU64());
@@ -432,7 +432,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_cf_is_check_bit = false;
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
-    EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
