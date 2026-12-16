@@ -78,6 +78,10 @@ void IREmitter::InstructionSynchronizationBarrier() {
     Inst(Opcode::A64InstructionSynchronizationBarrier);
 }
 
+IR::U64 IREmitter::GenericAuthenticationCode(const IR::U64& data, const IR::U64& modifier) {
+    return Inst<IR::U64>(Opcode::A64GenericAuthenticationCode, data, modifier);
+}
+
 IR::U32 IREmitter::GetCNTFRQ() {
     return Inst<IR::U32>(Opcode::A64GetCNTFRQ);
 }

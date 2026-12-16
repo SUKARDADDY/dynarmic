@@ -132,13 +132,10 @@ struct TranslatorVisitor final {
     bool SEVL();
     bool XPAC_1(bool D, Reg Rd);
     bool XPAC_2();
-    bool PACIA_1(bool Z, Reg Rn, Reg Rd);
+    bool PAuthAddress(bool zero_modifier, Reg Rn, Reg Rd);
     bool PACIA_2();
-    bool PACIB_1(bool Z, Reg Rn, Reg Rd);
     bool PACIB_2();
-    bool AUTIA_1(bool Z, Reg Rn, Reg Rd);
     bool AUTIA_2();
-    bool AUTIB_1(bool Z, Reg Rn, Reg Rd);
     bool AUTIB_2();
     bool BTI(Imm<2> upper_op2);
     bool ESB();

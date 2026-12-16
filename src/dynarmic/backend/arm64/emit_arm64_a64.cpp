@@ -12,6 +12,7 @@
 #include "dynarmic/backend/arm64/emit_context.h"
 #include "dynarmic/backend/arm64/fpsr_manager.h"
 #include "dynarmic/backend/arm64/reg_alloc.h"
+#include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -453,6 +454,16 @@ void EmitIR<IR::Opcode::A64InstructionSynchronizationBarrier>(oaknut::CodeGenera
 
     ctx.reg_alloc.PrepareForCall();
     EmitRelocation(code, ctx, LinkTarget::InstructionSynchronizationBarrierRaised);
+}
+
+template<>
+void EmitIR<IR::Opcode::A64GenericAuthenticationCode>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.reg_alloc.PrepareForCall(args[0], args[1]);
+    code.MOV(X2, mcl::bit_cast<u64>(&*ctx.conf.ptrauth_generic_key));
+    code.MOV(Xscratch0, mcl::bit_cast<u64>(&Common::Crypto::Qarma5GenericCode));
+    code.BLR(Xscratch0);
+    ctx.reg_alloc.DefineAsRegister(inst, X0);
 }
 
 template<>

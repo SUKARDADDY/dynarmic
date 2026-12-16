@@ -39,6 +39,52 @@ bool TranslatorVisitor::HINT([[maybe_unused]] Imm<4> CRm, [[maybe_unused]] Imm<3
     return true;
 }
 
+bool TranslatorVisitor::PACGA(Reg Rm, Reg Rn, Reg Rd) {
+    if (!options.ptrauth_generic_key_present) {
+        return InterpretThisInstruction();
+    }
+    const IR::U64 data = X(64, Rn);
+    const IR::U64 modifier = Rm == Reg::SP ? IR::U64(SP(64)) : IR::U64(X(64, Rm));
+    X(64, Rd, ir.GenericAuthenticationCode(data, modifier));
+    return true;
+}
+
+bool TranslatorVisitor::XPAC_1(bool data, Reg Rd) {
+    if (!options.ptrauth_address_layout) {
+        return InterpretThisInstruction();
+    }
+    const auto& layout = *options.ptrauth_address_layout;
+    const auto width = layout.virtual_address_bits;
+    if (width == 0 || width > 55) {
+        return InterpretThisInstruction();
+    }
+
+    const bool preserve_tag = data ? layout.data_top_byte_ignored : layout.instruction_top_byte_ignored;
+    const u64 mask = (~u64{0} << width) & (preserve_tag ? 0x00ff'ffff'ffff'ffff : ~u64{0});
+
+    // Bit 55 selects the address range even when the top byte is ignored.
+    const IR::U64 pointer = X(64, Rd);
+    const auto extension = ir.ArithmeticShiftRight(ir.LogicalShiftLeft(pointer, ir.Imm8(8)), ir.Imm8(63));
+    const auto address = ir.Or(ir.And(pointer, ir.Imm64(~mask)), ir.And(extension, ir.Imm64(mask)));
+    X(64, Rd, address);
+    return true;
+}
+
+bool TranslatorVisitor::XPAC_2() {
+    // XPACLRI is a hint when the embedding CPU has no PAuth layout.
+    return options.ptrauth_address_layout ? XPAC_1(false, Reg::R30) : true;
+}
+
+bool TranslatorVisitor::PAuthAddress(bool zero_modifier, Reg Rn, Reg /*Rd*/) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    if (zero_modifier && Rn != Reg::R31) {
+        return UnallocatedEncoding();
+    }
+    return true;
+}
+
 bool TranslatorVisitor::NOP() {
     return true;
 }

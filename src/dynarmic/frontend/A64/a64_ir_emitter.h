@@ -51,6 +51,7 @@ public:
     void DataSynchronizationBarrier();
     void DataMemoryBarrier();
     void InstructionSynchronizationBarrier();
+    IR::U64 GenericAuthenticationCode(const IR::U64& data, const IR::U64& modifier);
     IR::U32 GetCNTFRQ();
     IR::U64 GetCNTPCT();  // TODO: Ensure sub-basic-block cycle counts are updated before this.
     IR::U32 GetCTR();

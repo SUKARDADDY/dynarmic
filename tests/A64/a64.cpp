@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <boost/variant/get.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "./testenv.h"
+#include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/common/fp/fpsr.h"
+#include "dynarmic/frontend/A64/a64_location_descriptor.h"
+#include "dynarmic/frontend/A64/translate/a64_translate.h"
+#include "dynarmic/ir/basic_block.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 
 using namespace Dynarmic;
@@ -43,6 +48,190 @@ TEST_CASE("A64: Hint callback configuration", "[a64]") {
             REQUIRE(env.exceptions.empty());
         }
     }
+}
+
+TEST_CASE("A64: Disabled PAuth address keys", "[a64]") {
+    class PAuthTestEnv final : public A64TestEnv {
+    public:
+        std::optional<A64::Exception> exception;
+
+        void ExceptionRaised(u64 pc, A64::Exception reason) override {
+            REQUIRE(pc == 0);
+            exception = reason;
+        }
+    };
+
+    constexpr u64 address = 0x1000;
+    constexpr u64 instruction_target = 0x2000;
+    constexpr u64 data = 0x13371a2b3c4d5e6f;
+    struct TestCase {
+        const char* name;
+        u32 opcode;
+        u64 expected_x0 = address;
+        u64 expected_x1 = address;
+        u64 expected_lr = instruction_target;
+        u64 expected_pc = 4;
+        bool valid = true;
+    };
+    constexpr TestCase cases[] = {
+        {"PACIA", 0xdac10020},
+        {"PACIB", 0xdac10420},
+        {"PACDA", 0xdac10820},
+        {"PACDB", 0xdac10c20},
+        {"AUTIA", 0xdac11020},
+        {"AUTIB", 0xdac11420},
+        {"AUTDA", 0xdac11820},
+        {"AUTDB", 0xdac11c20},
+        {"PACIZA", 0xdac123e0},
+        {"AUTDZB", 0xdac13fe0},
+        {"PACIZA with a reserved modifier", 0xdac12020, address, address, instruction_target, 4, false},
+        {"BRAA", 0xd71f0841, address, address, instruction_target, instruction_target},
+        {"BRABZ", 0xd61f0c5f, address, address, instruction_target, instruction_target},
+        {"BRAAZ with a reserved modifier", 0xd61f0841, address, address, instruction_target, 4, false},
+        {"BLRAA using SP", 0xd73f085f, address, address, 4, instruction_target},
+        {"BLRABZ", 0xd63f0c5f, address, address, 4, instruction_target},
+        {"RETAA", 0xd65f0bff, address, address, instruction_target, instruction_target},
+        {"RETAB", 0xd65f0fff, address, address, instruction_target, instruction_target},
+        {"LDRAA with positive offset", 0xf8201420, data},
+        {"LDRAB with negative offset and writeback", 0xf8fffc20, data, address - 8},
+    };
+
+    for (const TestCase& test : cases) {
+        CAPTURE(test.name);
+        const auto read_code = [&](u64 pc) -> std::optional<u32> {
+            REQUIRE(pc == 0);
+            return test.opcode;
+        };
+        const auto default_block = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, {});
+        const auto default_terminal = default_block.GetTerminal();
+        REQUIRE(boost::get<IR::Term::Interpret>(&default_terminal) != nullptr);
+
+        PAuthTestEnv env;
+        env.code_mem = {test.opcode};
+        env.MemoryWrite64(address + 8, data);
+        env.MemoryWrite64(address - 8, data);
+        A64::UserConfig config{&env};
+        config.ptrauth_address_keys_disabled = true;
+        A64::Jit jit{config};
+        jit.SetPC(0);
+        jit.SetRegister(0, address);
+        jit.SetRegister(1, address);
+        jit.SetRegister(2, instruction_target);
+        jit.SetRegister(30, instruction_target);
+        jit.SetSP(address);
+        jit.Step();
+
+        const std::optional<A64::Exception> expected_exception =
+            test.valid ? std::nullopt : std::optional{A64::Exception::UnallocatedEncoding};
+        REQUIRE(env.exception == expected_exception);
+        REQUIRE(jit.GetRegister(0) == test.expected_x0);
+        REQUIRE(jit.GetRegister(1) == test.expected_x1);
+        REQUIRE(jit.GetRegister(30) == test.expected_lr);
+        REQUIRE(jit.GetPC() == test.expected_pc);
+    }
+}
+
+TEST_CASE("A64: PAuth pointer stripping", "[a64]") {
+    constexpr u32 xpaci = 0xdac143e0;
+    constexpr u32 xpacd = 0xdac147e0;
+    constexpr u32 xpaclri = 0xd50320ff;
+    constexpr A64::PAuthAddressLayout darwin_layout{47, false, true};
+    constexpr A64::PAuthAddressLayout narrow_layout{39, true, false};
+    constexpr u64 lower_pointer = 0xab6a'1234'5678'9abc;
+    constexpr u64 upper_pointer = 0x5a92'1234'5678'9abc;
+
+    struct TestCase {
+        u32 opcode;
+        size_t reg;
+        u64 pointer;
+        std::optional<A64::PAuthAddressLayout> layout;
+        u64 expected;
+    };
+    constexpr TestCase cases[] = {
+        {xpaci, 0, lower_pointer, darwin_layout, 0x0000'1234'5678'9abc},
+        {xpaci, 0, upper_pointer, darwin_layout, 0xffff'9234'5678'9abc},
+        {xpacd, 0, lower_pointer, darwin_layout, 0xab00'1234'5678'9abc},
+        {xpacd, 0, upper_pointer, darwin_layout, 0x5aff'9234'5678'9abc},
+        {xpaclri, 30, upper_pointer, darwin_layout, 0xffff'9234'5678'9abc},
+        {xpaci, 0, 0xa502'f149'2345'6789, narrow_layout, 0xa500'0049'2345'6789},
+        {xpacd, 0, 0xa502'f149'2345'6789, narrow_layout, 0x0000'0049'2345'6789},
+        {xpaclri, 30, upper_pointer, std::nullopt, upper_pointer},
+    };
+
+    for (const TestCase& test : cases) {
+        for (const bool keys_disabled : {false, true}) {
+            CAPTURE(test.opcode, test.pointer, keys_disabled);
+            A64TestEnv env;
+            env.code_mem = {test.opcode};
+            A64::UserConfig config{&env};
+            config.ptrauth_address_keys_disabled = keys_disabled;
+            config.ptrauth_address_layout = test.layout;
+            A64::Jit jit{config};
+            jit.SetPC(0);
+            jit.SetRegister(test.reg, test.pointer);
+            jit.Step();
+            REQUIRE(jit.GetRegister(test.reg) == test.expected);
+            REQUIRE(jit.GetPC() == 4);
+        }
+    }
+
+    for (const u32 opcode : {xpaci, xpacd}) {
+        const auto read_code = [opcode](u64) -> std::optional<u32> { return opcode; };
+        const auto default_block = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, {});
+        const auto terminal = default_block.GetTerminal();
+        REQUIRE(boost::get<IR::Term::Interpret>(&terminal) != nullptr);
+    }
+}
+
+TEST_CASE("A64: PACGA uses the generic QARMA5 key", "[a64]") {
+    // QARMA-64 five-round S-box 2 vector, also used by the QARMA64 reference.
+    constexpr u64 data = 0xfb623599'da6e8127;
+    constexpr u64 modifier = 0x477d469d'ec0b8762;
+    constexpr std::array<u64, 2> key{0x84be85ce'9804e94b, 0xec2802d4'e0a488e9};
+    REQUIRE(Common::Crypto::Qarma5(data, modifier, key[0], key[1]) == 0xc003b939'99b33765);
+
+    constexpr u32 pacga_register = 0x9ac23020;  // PACGA X0, X1, X2
+    constexpr u32 pacga_sp = 0x9adf3020;        // PACGA X0, X1, SP
+    constexpr u32 pacga_zero = 0x9ac233e0;      // PACGA X0, XZR, X2
+    struct TestCase {
+        u32 opcode;
+        u64 key_high;
+        u64 key_low;
+        u64 expected;
+    };
+    constexpr TestCase cases[] = {
+        {pacga_register, key[0], key[1], 0xc003b939'00000000},
+        {pacga_sp, key[0], key[1], 0xeed2b0e2'00000000},
+        {pacga_zero, key[0], key[1], 0xcdbc137c'00000000},
+        {pacga_register, key[0] + 1, key[1], 0x35d79a87'00000000},
+        {pacga_register, key[0], key[1] + 1, 0x96179477'00000000},
+    };
+
+    for (const TestCase& test : cases) {
+        for (const bool address_keys_disabled : {false, true}) {
+            CAPTURE(test.opcode, test.key_high, test.key_low, address_keys_disabled);
+            A64TestEnv env;
+            env.code_mem = {test.opcode};
+            A64::UserConfig config{&env};
+            config.ptrauth_address_keys_disabled = address_keys_disabled;
+            config.ptrauth_generic_key = std::array{test.key_high, test.key_low};
+            A64::Jit jit{config};
+            jit.SetPC(0);
+            jit.SetRegister(1, data);
+            jit.SetRegister(2, modifier);
+            jit.SetSP(modifier + 1);
+            jit.Step();
+            REQUIRE(jit.GetRegister(0) == test.expected);
+            REQUIRE(jit.GetPC() == 4);
+        }
+    }
+
+    const auto read_code = [pacga_register](u64) -> std::optional<u32> { return pacga_register; };
+    A64::TranslationOptions options;
+    options.ptrauth_address_keys_disabled = true;
+    const auto fallback = A64::Translate(A64::LocationDescriptor{0, FP::FPCR{}, true}, read_code, options);
+    const auto terminal = fallback.GetTerminal();
+    REQUIRE(boost::get<IR::Term::Interpret>(&terminal) != nullptr);
 }
 
 TEST_CASE("A64: FRINTTS rounds to a signed integer range", "[a64]") {
