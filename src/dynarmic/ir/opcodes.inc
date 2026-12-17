@@ -66,6 +66,7 @@ A64OPC(SetSP,                                               Void,           U64 
 A64OPC(SetFPCR,                                             Void,           U32                                                             )
 A64OPC(SetFPSR,                                             Void,           U32                                                             )
 A64OPC(SetPC,                                               Void,           U64                                                             )
+A64OPC(GenericAuthenticationCode,                          U64,            U64,            U64                                             )
 A64OPC(CallSupervisor,                                      Void,           U32                                                             )
 A64OPC(ExceptionRaised,                                     Void,           U64,            U64                                             )
 A64OPC(DataCacheOperationRaised,                            Void,           U64,            U64,            U64                             )
@@ -708,6 +709,8 @@ OPCODE(FPVectorRecipStepFused64,                            U128,           U128
 OPCODE(FPVectorRoundInt16,                                  U128,           U128,           U8,             U1,             U1              )
 OPCODE(FPVectorRoundInt32,                                  U128,           U128,           U8,             U1,             U1              )
 OPCODE(FPVectorRoundInt64,                                  U128,           U128,           U8,             U1,             U1              )
+OPCODE(FPVectorRoundIntBounded32,                           U128,           U128,           U1,             U1,             U1              )
+OPCODE(FPVectorRoundIntBounded64,                           U128,           U128,           U1,             U1,             U1              )
 OPCODE(FPVectorRSqrtEstimate16,                             U128,           U128,           U1                                              )
 OPCODE(FPVectorRSqrtEstimate32,                             U128,           U128,           U1                                              )
 OPCODE(FPVectorRSqrtEstimate64,                             U128,           U128,           U1                                              )
@@ -767,11 +770,13 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
 A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
 A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
 A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
-// LSE atomics (designgears): (vaddr, operand, op<<4|log2size) -> old value zero-extended
-A64OPC(AtomicRMW,                                           U64,            U64,            U64,            U8                              )
-// (vaddr, expected, desired, log2size) -> old value zero-extended
-A64OPC(AtomicCAS,                                           U64,            U64,            U64,            U64,            U8              )
-A64OPC(AtomicCAS128,                                        U128,           U64,            U128,           U128                            )
+// LSE atomics carry the instruction location for a callback memory abort.
+A64OPC(AtomicRMW,                                           U64,            U64,            U64,            U64,            U8              )
+A64OPC(AtomicCAS8,                                          U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicCAS16,                                         U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicCAS32,                                         U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicCAS128,                                        U128,           U64,            U64,            U128,           U128            )
 
 // Coprocessor
 A32OPC(CoprocInternalOperation,                             Void,           CoprocInfo                                                      )

@@ -10,6 +10,8 @@ add_library(dynarmic
     common/crypto/aes.h
     common/crypto/crc32.cpp
     common/crypto/crc32.h
+    common/crypto/qarma.cpp
+    common/crypto/qarma.h
     common/crypto/sm4.cpp
     common/crypto/sm4.h
     common/fp/fpcr.h

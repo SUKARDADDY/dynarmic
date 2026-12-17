@@ -538,7 +538,7 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
 
 // ---- LSE atomics (designgears/x86sim) --------------------------------------------------------------------------
 // Inline lock-prefixed x86 on the fastmem address (r13 + vaddr). x86 locked RMWs are full barriers, so the
-// acquire/release variants need nothing extra. Without fastmem, a non-atomic callback fallback is used.
+// acquire/release variants need nothing extra. Callback memory uses the embedder's compare-exchange.
 
 namespace Dynarmic::Backend::X64 {
 
@@ -569,32 +569,60 @@ s64 SignExtendSized(u64 v, size_t log2) {
 
 u64 AtomicRMWFallback(A64::UserCallbacks* cb, u64 vaddr, u64 operand, u64 imm) {
     const size_t log2 = imm & 0xf;
+    const size_t size = size_t{1} << log2;
     const u64 mask = log2 == 3 ? ~u64(0) : (u64(1) << (8 << log2)) - 1;
-    const u64 old = SizedRead(cb, vaddr, log2) & mask;
+    u64 old = 0;
     operand &= mask;
-    u64 nv = 0;
-    switch (imm >> 4) {
-    case 0: nv = old + operand; break;
-    case 1: nv = old & ~operand; break;
-    case 2: nv = old ^ operand; break;
-    case 3: nv = old | operand; break;
-    case 4: nv = SignExtendSized(old, log2) > SignExtendSized(operand, log2) ? old : operand; break;
-    case 5: nv = SignExtendSized(old, log2) < SignExtendSized(operand, log2) ? old : operand; break;
-    case 6: nv = old > operand ? old : operand; break;
-    case 7: nv = old < operand ? old : operand; break;
-    default: nv = operand; break;
+    bool atomic = true;
+    for (;;) {
+        u64 nv = 0;
+        switch (imm >> 4) {
+        case 0: nv = old + operand; break;
+        case 1: nv = old & ~operand; break;
+        case 2: nv = old ^ operand; break;
+        case 3: nv = old | operand; break;
+        case 4: nv = SignExtendSized(old, log2) > SignExtendSized(operand, log2) ? old : operand; break;
+        case 5: nv = SignExtendSized(old, log2) < SignExtendSized(operand, log2) ? old : operand; break;
+        case 6: nv = old > operand ? old : operand; break;
+        case 7: nv = old < operand ? old : operand; break;
+        default: nv = operand; break;
+        }
+        if (!atomic) {
+            SizedWrite(cb, vaddr, log2, nv);
+            return old;
+        }
+        switch (cb->MemoryAtomicCompareExchange(vaddr, size, &old, &nv)) {
+        case A64::AtomicCompareExchangeResult::Mismatch:
+            continue;
+        case A64::AtomicCompareExchangeResult::Unsupported:
+            old = SizedRead(cb, vaddr, log2) & mask;
+            atomic = false;
+            continue;
+        case A64::AtomicCompareExchangeResult::Exchanged:
+        case A64::AtomicCompareExchangeResult::Abort:
+            return old;
+        }
     }
-    SizedWrite(cb, vaddr, log2, nv);
+}
+
+template<size_t log2>
+u64 AtomicCASFallback(A64::UserCallbacks* cb, u64 vaddr, u64 expected, u64 desired) {
+    const u64 mask = log2 == 3 ? ~u64(0) : (u64(1) << (8 << log2)) - 1;
+    u64 old = expected & mask;
+    if (cb->MemoryAtomicCompareExchange(vaddr, size_t{1} << log2, &old, &desired) ==
+        A64::AtomicCompareExchangeResult::Unsupported) {
+        old = SizedRead(cb, vaddr, log2) & mask;
+        if (old == (expected & mask)) {
+            SizedWrite(cb, vaddr, log2, desired);
+        }
+    }
     return old;
 }
 
-u64 AtomicCASFallback(A64::UserCallbacks* cb, u64 vaddr, u64 expected, u64 desired, u64 log2) {
-    const u64 mask = log2 == 3 ? ~u64(0) : (u64(1) << (8 << log2)) - 1;
-    const u64 old = SizedRead(cb, vaddr, log2) & mask;
-    if (old == (expected & mask)) {
-        SizedWrite(cb, vaddr, log2, desired);
-    }
-    return old;
+void AtomicCAS128Fallback(A64::UserCallbacks* cb, u64 vaddr, A64::Vector* expected, const A64::Vector* desired) {
+    const auto result = cb->MemoryAtomicCompareExchange(vaddr, sizeof(*expected), expected, desired);
+    ASSERT_MSG(result != A64::AtomicCompareExchangeResult::Unsupported,
+               "CASP (128-bit) requires an atomic compare-exchange callback or fastmem");
 }
 
 Xbyak::Address SizedPtr(BlockOfCode& code, size_t log2, const Xbyak::RegExp& e) {
@@ -637,20 +665,21 @@ void StripTag(BlockOfCode& code, const Xbyak::Reg64& vaddr) {
 
 void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const u8 imm = args[2].GetImmediateU8();
+    const u8 imm = args[3].GetImmediateU8();
     const size_t log2 = imm & 0xf;
     const unsigned op = imm >> 4;
 
     if (!conf.fastmem_pointer) {
-        ctx.reg_alloc.HostCall(inst, {}, args[0], args[1], args[2]);
+        ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
         code.CallFunction(&AtomicRMWFallback);
+        EmitCheckMemoryAbort(ctx, inst);
         return;
     }
 
     if (op == 0 || op == 8) {
-        const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[1]);
-        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[0]);
+        const Xbyak::Reg64 value = ctx.reg_alloc.UseScratchGpr(args[2]);
+        const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
         StripTag(code, vaddr);
         const auto mem = SizedPtr(code, log2, FastmemBase(conf, vaddr));
         if (op == 0) {
@@ -665,8 +694,8 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     }
 
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
-    const Xbyak::Reg64 operand = ctx.reg_alloc.UseScratchGpr(args[1]);
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[0]);
+    const Xbyak::Reg64 operand = ctx.reg_alloc.UseScratchGpr(args[2]);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
     StripTag(code, vaddr);
     const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 cur = ctx.reg_alloc.ScratchGpr();
@@ -714,21 +743,39 @@ void A64EmitX64::EmitA64AtomicRMW(A64EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, rax);
 }
 
-void A64EmitX64::EmitA64AtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
+void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS(ctx, inst, 0);
+}
+
+void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS(ctx, inst, 1);
+}
+
+void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS(ctx, inst, 2);
+}
+
+void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS(ctx, inst, 3);
+}
+
+void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst, size_t log2) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const size_t log2 = args[3].GetImmediateU8();
 
     if (!conf.fastmem_pointer) {
-        ctx.reg_alloc.HostCall(inst, {}, args[0], args[1], args[2]);
+        ctx.reg_alloc.HostCall(inst, {}, args[1], args[2], args[3]);
         code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
-        code.mov(code.ABI_PARAM5, log2);
-        code.CallFunction(&AtomicCASFallback);
+        static constexpr auto fallback = std::array{
+            &AtomicCASFallback<0>, &AtomicCASFallback<1>, &AtomicCASFallback<2>, &AtomicCASFallback<3>,
+        };
+        code.CallFunction(fallback[log2]);
+        EmitCheckMemoryAbort(ctx, inst);
         return;
     }
 
-    ctx.reg_alloc.UseScratch(args[1], HostLoc::RAX);
-    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[2]);
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[0]);
+    ctx.reg_alloc.UseScratch(args[2], HostLoc::RAX);
+    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(args[3]);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
     StripTag(code, vaddr);
     code.lock();
     code.cmpxchg(SizedPtr(code, log2, FastmemBase(conf, vaddr)), SizedReg(desired, log2));
@@ -737,15 +784,37 @@ void A64EmitX64::EmitA64AtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64AtomicCAS128(A64EmitContext& ctx, IR::Inst* inst) {
-    ASSERT_MSG(conf.fastmem_pointer, "CASP (128-bit) needs fastmem");
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (!conf.fastmem_pointer) {
+        constexpr u32 stack_space = 32 + ABI_SHADOW_SPACE;
+        const auto vaddr = ctx.reg_alloc.UseGpr(args[1]);
+        const auto expected = ctx.reg_alloc.UseXmm(args[2]);
+        const auto desired = ctx.reg_alloc.UseXmm(args[3]);
+        const auto result = ctx.reg_alloc.ScratchXmm();
+        ctx.reg_alloc.EndOfAllocScope();
+
+        ctx.reg_alloc.HostCall(nullptr);
+        ctx.reg_alloc.AllocStackSpace(stack_space);
+        code.mov(code.ABI_PARAM2, vaddr);
+        code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
+        code.lea(code.ABI_PARAM4, ptr[rsp + ABI_SHADOW_SPACE + 16]);
+        code.movups(xword[code.ABI_PARAM3], expected);
+        code.movups(xword[code.ABI_PARAM4], desired);
+        code.mov(code.ABI_PARAM1, mcl::bit_cast<u64>(conf.callbacks));
+        code.CallFunction(&AtomicCAS128Fallback);
+        code.movups(result, xword[rsp + ABI_SHADOW_SPACE]);
+        ctx.reg_alloc.ReleaseStackSpace(stack_space);
+        ctx.reg_alloc.DefineValue(inst, result);
+        EmitCheckMemoryAbort(ctx, inst);
+        return;
+    }
     ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     ctx.reg_alloc.ScratchGpr(HostLoc::RBX);
     ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
     ctx.reg_alloc.ScratchGpr(HostLoc::RDX);
-    const Xbyak::Xmm expected = ctx.reg_alloc.UseXmm(args[1]);
-    const Xbyak::Xmm desired = ctx.reg_alloc.UseXmm(args[2]);
-    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[0]);
+    const Xbyak::Xmm expected = ctx.reg_alloc.UseXmm(args[2]);
+    const Xbyak::Xmm desired = ctx.reg_alloc.UseXmm(args[3]);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(args[1]);
     StripTag(code, vaddr);
     const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
 
