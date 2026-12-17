@@ -102,6 +102,15 @@ bool TranslatorVisitor::STURx_LDURx(Imm<2> size, Imm<2> opc, Imm<9> imm9, Reg Rn
     return LoadStoreRegisterImmediate(*this, wback, postindex, scale, offset, size, opc, Rn, Rt);
 }
 
+bool TranslatorVisitor::LDRA(bool /*M*/, bool S, Imm<9> imm9, bool wback, Reg Rn, Reg Rt) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    constexpr size_t scale = 3;
+    const u64 offset = concatenate(Imm<1>{S}, imm9).SignExtend<u64>() << scale;
+    return LoadStoreRegisterImmediate(*this, wback, false, scale, offset, Imm<2>{0b11}, Imm<2>{0b01}, Rn, Rt);
+}
+
 bool TranslatorVisitor::PRFM_imm([[maybe_unused]] Imm<12> imm12, [[maybe_unused]] Reg Rn, [[maybe_unused]] Reg Rt) {
     // Currently a NOP (which is valid behavior, as indicated by
     // the ARMv8 architecture reference manual)

@@ -163,6 +163,11 @@ void EmitIR<IR::Opcode::A64InstructionSynchronizationBarrier>(biscuit::Assembler
 }
 
 template<>
+void EmitIR<IR::Opcode::A64GenericAuthenticationCode>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+    UNIMPLEMENTED();
+}
+
+template<>
 void EmitIR<IR::Opcode::A64GetCNTFRQ>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
     UNIMPLEMENTED();
 }

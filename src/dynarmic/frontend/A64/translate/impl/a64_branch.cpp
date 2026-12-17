@@ -82,6 +82,33 @@ bool TranslatorVisitor::RET(Reg Rn) {
     return false;
 }
 
+bool TranslatorVisitor::BRA(bool Z, bool /*M*/, Reg Rn, Reg Rm) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    if (!Z && Rm != Reg::R31) {
+        return UnallocatedEncoding();
+    }
+    return BR(Rn);
+}
+
+bool TranslatorVisitor::BLRA(bool Z, bool /*M*/, Reg Rn, Reg Rm) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    if (!Z && Rm != Reg::R31) {
+        return UnallocatedEncoding();
+    }
+    return BLR(Rn);
+}
+
+bool TranslatorVisitor::RETA(bool /*M*/) {
+    if (!options.ptrauth_address_keys_disabled) {
+        return InterpretThisInstruction();
+    }
+    return RET(Reg::R30);
+}
+
 bool TranslatorVisitor::CBZ(bool sf, Imm<19> imm19, Reg Rt) {
     const size_t datasize = sf ? 64 : 32;
     const s64 offset = concatenate(imm19, Imm<2>{0}).SignExtend<s64>();
