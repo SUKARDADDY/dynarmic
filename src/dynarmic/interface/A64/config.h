@@ -81,6 +81,13 @@ enum class InstructionCacheOperation {
     InvalidateAllToPoUInnerSharable
 };
 
+enum class AtomicCompareExchangeResult {
+    Exchanged,
+    Mismatch,
+    Abort,
+    Unsupported,
+};
+
 struct UserCallbacks {
     virtual ~UserCallbacks() = default;
 
@@ -112,6 +119,13 @@ struct UserCallbacks {
     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive128(VAddr /*vaddr*/, Vector /*value*/, Vector /*expected*/) { return false; }
 
+    // A little-endian compare-exchange of size bytes. On mismatch, return the
+    // observed value through expected. Report guest access faults before returning Abort.
+    virtual AtomicCompareExchangeResult MemoryAtomicCompareExchange(VAddr, std::size_t,
+                                                                     void*, const void*) {
+        return AtomicCompareExchangeResult::Unsupported;
+    }
+
     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
     // return the same value at any point in time for this vaddr. The JIT may use this information
     // in optimizations.
@@ -136,6 +150,14 @@ struct UserCallbacks {
     virtual std::uint64_t GetTicksRemaining() = 0;
     // Get value in the emulated counter-timer physical count register.
     virtual std::uint64_t GetCNTPCT() = 0;
+};
+
+/// EL0 address layout for PAuth pointer stripping. Both address ranges use
+/// the same virtual address width and top-byte settings.
+struct PAuthAddressLayout {
+    std::uint8_t virtual_address_bits;
+    bool instruction_top_byte_ignored;
+    bool data_top_byte_ignored;
 };
 
 struct UserConfig {
@@ -179,6 +201,18 @@ struct UserConfig {
     /// When set to true, UserCallbacks::ExceptionRaised will be called when any hint
     /// instruction is executed.
     bool hook_hint_instructions = false;
+
+    /// Model EL0 with PAuth address keys IA, IB, DA, and DB disabled. Address
+    /// signing and authentication leave the pointer unchanged in this mode.
+    bool ptrauth_address_keys_disabled = false;
+
+    /// Address layout for XPACI, XPACD and XPACLRI, independent of the key
+    /// enables. Supply a virtual address width of 1 through 55 bits.
+    std::optional<PAuthAddressLayout> ptrauth_address_layout = std::nullopt;
+
+    /// PACGA's QARMA5 key, as the high 64 bits followed by the low 64 bits.
+    /// All threads of an emulated process should use the same key.
+    std::optional<std::array<std::uint64_t, 2>> ptrauth_generic_key = std::nullopt;
 
     /// Counter-timer frequency register. The value of the register is not interpreted by
     /// dynarmic.

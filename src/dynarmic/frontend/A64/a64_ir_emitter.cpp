@@ -78,6 +78,10 @@ void IREmitter::InstructionSynchronizationBarrier() {
     Inst(Opcode::A64InstructionSynchronizationBarrier);
 }
 
+IR::U64 IREmitter::GenericAuthenticationCode(const IR::U64& data, const IR::U64& modifier) {
+    return Inst<IR::U64>(Opcode::A64GenericAuthenticationCode, data, modifier);
+}
+
 IR::U32 IREmitter::GetCNTFRQ() {
     return Inst<IR::U32>(Opcode::A64GetCNTFRQ);
 }
@@ -191,15 +195,17 @@ IR::U32 IREmitter::ExclusiveWriteMemory128(const IR::U64& vaddr, const IR::U128&
 }
 
 IR::U64 IREmitter::AtomicRMW(const IR::U64& vaddr, const IR::U64& operand, u8 op, size_t log2size) {
-    return Inst<IR::U64>(Opcode::A64AtomicRMW, vaddr, operand, Imm8(static_cast<u8>((op << 4) | log2size)));
+    return Inst<IR::U64>(Opcode::A64AtomicRMW, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(static_cast<u8>((op << 4) | log2size)));
 }
 
 IR::U64 IREmitter::AtomicCAS(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired, size_t log2size) {
-    return Inst<IR::U64>(Opcode::A64AtomicCAS, vaddr, expected, desired, Imm8(static_cast<u8>(log2size)));
+    constexpr Opcode opcodes[] = {Opcode::A64AtomicCAS8, Opcode::A64AtomicCAS16,
+                                  Opcode::A64AtomicCAS32, Opcode::A64AtomicCAS64};
+    return Inst<IR::U64>(opcodes[log2size], ImmCurrentLocationDescriptor(), vaddr, expected, desired);
 }
 
 IR::U128 IREmitter::AtomicCAS128(const IR::U64& vaddr, const IR::U128& expected, const IR::U128& desired) {
-    return Inst<IR::U128>(Opcode::A64AtomicCAS128, vaddr, expected, desired);
+    return Inst<IR::U128>(Opcode::A64AtomicCAS128, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
 }
 
 IR::U32 IREmitter::GetW(Reg reg) {
