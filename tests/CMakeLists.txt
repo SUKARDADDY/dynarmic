@@ -68,6 +68,13 @@ endif()
 if ("x86_64" IN_LIST ARCHITECTURE)
     target_link_libraries(dynarmic_tests PRIVATE xbyak::xbyak)
 
+    if ("A64" IN_LIST DYNARMIC_FRONTENDS)
+        target_architecture_specific_sources(dynarmic_tests "x86_64" A64/shared_profile.cpp)
+        # GetBlock reads the profiling switch only once per process.
+        add_test(NAME dynarmic_shared_profile COMMAND dynarmic_tests "[shared-profile]")
+        set_tests_properties(dynarmic_shared_profile PROPERTIES ENVIRONMENT "X86SIM_A64_PROFILE=1")
+    endif()
+
     target_architecture_specific_sources(dynarmic_tests "x86_64"
         x64_cpu_info.cpp
     )
