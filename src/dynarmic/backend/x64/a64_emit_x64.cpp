@@ -47,6 +47,7 @@
 #include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/backend/x64/perf_map.h"
 #include "dynarmic/backend/x64/stack_layout.h"
+#include "dynarmic/common/crypto/qarma.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/a64_types.h"
 #include "dynarmic/ir/basic_block.h"
@@ -266,7 +267,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         std::puts(IR::DumpBlock(block).c_str());
     }
     if (aot_successors) {
-        CollectSuccessors(block.GetTerminal(), *aot_successors);
+        CollectSuccessors(block.TerminalRef(), *aot_successors);
         for (const auto& inst : block) {
             if (inst.GetOpcode() == IR::Opcode::PushRSB && inst.GetArg(0).IsImmediate()) {
                 aot_successors->push_back(inst.GetArg(0).GetU64());
@@ -440,7 +441,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_cf_is_check_bit = false;
     }
     block_sets_fpcr = std::any_of(block.begin(), block.end(), [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
-    EmitX64::EmitTerminal(block.GetTerminal(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
@@ -1193,11 +1194,12 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
 // page-cache folios are 2 MB (the mounts are huge=advise); every process maps it MAP_PRIVATE with MADV_HUGEPAGE and
 // read faults map whole PMDs (the code region base is 2 MB aligned, so addresses and file offsets agree mod 2 MB).
 // One copy per layout name; others in the directory are dropped when a new one is built (mapped ones stay alive
-// until their processes exit). X86SIM_A64_AOT_HUGE=0: map the .map file itself as before. Caller holds the layout lock.
+// until their processes exit). X86SIM_A64_AOT_HUGE=0: map the .map file itself as before.
 // Speed 34: fills hp (huge-page tmpfs copy of the .map) from mfd; false when it failed or got small pages.
 bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 len) {
     const std::string tmp = hp + ".tmp." + std::to_string(getpid());
-    const int w = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    // O_EXCL: callers may not hold the layout lock (#447), and phones' pid namespaces can repeat a pid
+    const int w = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (w < 0) {
         return false;
     }
@@ -1472,6 +1474,11 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     const u64 end_ceil = (end_u64 + page - 1) & ~(page - 1);
     std::string map_path;
     bool mapped = false;
+    const auto lock = [&] {
+        if (lock_fd < 0 && !map_path.empty() && (lock_fd = open((map_path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644)) >= 0) {
+            flock(lock_fd, LOCK_EX);
+        }
+    };
     if (shared_image && !std::getenv("X86SIM_A64_JITCACHE_NOLINK") && !std::getenv("X86SIM_A64_JITCACHE_SKIP_RANGE")) {
         u64 h = 0xcbf29ce484222325ull;
         const auto mix = [&h](u64 v) {
@@ -1503,9 +1510,11 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         map_path = path + hex;
         // Speed 7: one process at a time builds and publishes the .map/.idx; the others wait here and map them
         // (with every daemon on the image, ~25 processes start together and each built a private copy).
-        lock_fd = open((map_path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (lock_fd >= 0) {
-            flock(lock_fd, LOCK_EX);
+        // x86Sim (#447): only a process that may write takes it. The .idx is published after the .map and neither changes
+        // once published, so with the .idx there a process maps both without the lock (one process stalled under it, in
+        // swap for minutes, held up every process starting with this layout, on every phone).
+        if (access((map_path + ".idx").c_str(), F_OK) != 0) {
+            lock();
         }
         const int mfd = open(map_path.c_str(), O_RDONLY | O_CLOEXEC);
         struct stat mst {};
@@ -1560,6 +1569,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         }
         std::fseek(f, data_off, SEEK_SET);
     }
+    lock();  // the full parse may publish the .map and .idx
 
     // one fread per section (it was three per block entry: ~4M calls per process)
     std::vector<std::tuple<u64, u64, u64>> entries;
@@ -2855,6 +2865,14 @@ void A64EmitX64::EmitA64InstructionSynchronizationBarrier(A64EmitContext& ctx, I
     EmitPinnedStore();
     Devirtualize<&A64::UserCallbacks::InstructionSynchronizationBarrierRaised>(conf.callbacks).EmitCall(code);
     EmitPinnedLoad();
+}
+
+void A64EmitX64::EmitA64GenericAuthenticationCode(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    ctx.has_host_call = true;
+    ctx.reg_alloc.HostCall(inst, args[0], args[1]);
+    code.mov(code.ABI_PARAM3, reinterpret_cast<u64>(&*conf.ptrauth_generic_key));
+    code.CallFunction(Common::Crypto::Qarma5GenericCode);
 }
 
 void A64EmitX64::EmitA64GetCNTFRQ(A64EmitContext& ctx, IR::Inst* inst) {

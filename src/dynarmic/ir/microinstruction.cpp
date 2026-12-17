@@ -71,7 +71,10 @@ bool Inst::IsSharedMemoryRead() const {
     case Opcode::A64ReadMemory64:
     case Opcode::A64ReadMemory128:
     case Opcode::A64AtomicRMW:
-    case Opcode::A64AtomicCAS:
+    case Opcode::A64AtomicCAS8:
+    case Opcode::A64AtomicCAS16:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
     case Opcode::A64AtomicCAS128:
         return true;
 
@@ -92,7 +95,10 @@ bool Inst::IsSharedMemoryWrite() const {
     case Opcode::A64WriteMemory64:
     case Opcode::A64WriteMemory128:
     case Opcode::A64AtomicRMW:
-    case Opcode::A64AtomicCAS:
+    case Opcode::A64AtomicCAS8:
+    case Opcode::A64AtomicCAS16:
+    case Opcode::A64AtomicCAS32:
+    case Opcode::A64AtomicCAS64:
     case Opcode::A64AtomicCAS128:
         return true;
 
@@ -399,6 +405,8 @@ bool Inst::ReadsFromAndWritesToFPSRCumulativeExceptionBits() const {
     case Opcode::FPVectorRoundInt16:
     case Opcode::FPVectorRoundInt32:
     case Opcode::FPVectorRoundInt64:
+    case Opcode::FPVectorRoundIntBounded32:
+    case Opcode::FPVectorRoundIntBounded64:
     case Opcode::FPVectorRSqrtEstimate16:
     case Opcode::FPVectorRSqrtEstimate32:
     case Opcode::FPVectorRSqrtEstimate64:
