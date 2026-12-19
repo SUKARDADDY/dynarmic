@@ -201,6 +201,10 @@ void Jit::UnlockShared(SharedCode& shared) {
     shared.mutex().unlock();
 }
 
+void Jit::ResetSharedLockInChild(SharedCode& shared) {
+    new (&shared.mutex()) std::recursive_mutex();
+}
+
 std::string Jit::GetMemoryReport(SharedCode& shared) {
     std::unique_lock lock{shared.mutex()};
     return shared.emitter.MemoryReport();

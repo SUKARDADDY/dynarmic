@@ -57,6 +57,10 @@ public:
     /// another thread translated would wait for it forever.
     static void LockShared(SharedCode& shared);
     static void UnlockShared(SharedCode& shared);
+    /// x86sim-retail: in a child forked with the translation lock held (LockShared in a pthread_atfork prepare
+    /// handler): the lock as new. Unlocking it there fails (a recursive mutex checks its owner, whose thread id the
+    /// child does not have), and the child would wait for it at its first translation.
+    static void ResetSharedLockInChild(SharedCode& shared);
     /// x86Sim Speed 31: descriptors of the blocks this process translated itself (not the image's), persistable ones
     /// with a guest PC in [lo, hi) (training feedback from processes that run on the AOT image).
     static std::vector<std::uint64_t> GetDynamicDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
