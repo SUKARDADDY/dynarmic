@@ -1,6 +1,7 @@
 include(TargetArchitectureSpecificSources)
 
 add_executable(dynarmic_tests
+    fp/FPMulAdd.cpp
     fp/FPToFixed.cpp
     fp/FPValue.cpp
     fp/mantissa_util_tests.cpp
