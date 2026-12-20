@@ -79,10 +79,15 @@ FPUnpacked FusedMulAdd(FPUnpacked addend, FPUnpacked op1, FPUnpacked op2) {
     }
 
     if (result.upper == 0) {
+        if (result.lower == 0) {
+            return FPUnpacked{result_sign, result_exponent, 0};
+        }
         // Near-total cancellation (only reachable with double-precision operands, as in fma(a, b, -(a * b))): the
-        // difference fits in the low 64 bits, with its point still at product_point_position. FPRound normalizes it.
-        constexpr int point_position_correction = static_cast<int>(normalized_point_position) - static_cast<int>(product_point_position);
-        return FPUnpacked{result_sign, result_exponent + point_position_correction, result.lower};
+        // difference fits in the low 64 bits. Move it into the upper half and normalize it below like any other result:
+        // FPRound must not get a mantissa with bit 63 set (it would round a residual beyond 64 bits as more than half).
+        // The shift below is then at least -1, which is exact because the lower half is zero.
+        result = result << 64;
+        result_exponent -= 64;
     }
 
     const int required_shift = normalized_point_position - mcl::bit::highest_set_bit(result.upper);
