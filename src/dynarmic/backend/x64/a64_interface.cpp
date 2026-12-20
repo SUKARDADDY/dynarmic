@@ -210,6 +210,17 @@ std::string Jit::GetMemoryReport(SharedCode& shared) {
     return shared.emitter.MemoryReport();
 }
 
+std::size_t Jit::DropLiveTranslations(SharedCode& shared) {
+    std::unique_lock lock{shared.mutex()};
+    std::vector<CodePtr> pinned;
+    if (CodePtr s = shared.interp_stub.load(std::memory_order_acquire)) {
+        pinned.push_back(s);
+    }
+    const std::size_t bytes = shared.emitter.DropLiveTranslations(pinned);
+    ++shared.invalidate_gen;  // every thread's return predictions go (they may point into the dropped code)
+    return bytes;
+}
+
 std::shared_ptr<Jit::SharedCode> Jit::MakeSharedCode(UserConfig conf) {
     ASSERT(conf.shared_translations);
     return std::make_shared<SharedCode>(conf);
