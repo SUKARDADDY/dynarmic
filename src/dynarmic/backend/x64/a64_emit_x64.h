@@ -102,6 +102,11 @@ public:
     void SetConstantPoolRegion(const std::vector<u8>& pool, size_t region_off);
 
     void ClearCache() override;
+    /// x86sim-retail: drops every live-translated block (not the static image's) and gives their memory back: the code
+    /// pages (but those holding a pointer in `pinned`), the block, link, fastmem, reloc and range records, the fast
+    /// dispatch table. The caller holds the shared lock and knows no thread runs translated code. Returns code bytes
+    /// released.
+    size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);

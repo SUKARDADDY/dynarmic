@@ -117,6 +117,13 @@ public:
         static_entries = nullptr;
     }
 
+    // x86sim-retail: the live-translated blocks' entries go, their memory with them; the static image's stay.
+    void ClearDynamic() {
+        std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>>{}.swap(entries);
+        decltype(overflow){}.swap(overflow);
+        sorted = 0;
+    }
+
     size_t size() const { return entries.size() + overflow.size(); }
     size_t static_size() const { return static_n; }
     size_t MemoryBytes() const { return entries.capacity() * sizeof(Entry) + overflow.bucket_count() * 32 + callbacks.capacity() * 8; }

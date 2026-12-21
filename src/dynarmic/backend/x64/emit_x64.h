@@ -238,6 +238,13 @@ protected:
     public:
         // x86Sim (Speed 11): robin hood probing stays short at 0.9; the default 0.5 left half of the 24 B buckets empty
         PatchTable() { heads.max_load_factor(0.9f); }
+        // x86sim-retail: empty, its memory given back (clear keeps the bucket arrays and the vectors' capacity)
+        void Release() {
+            decltype(heads){}.swap(heads);
+            heads.max_load_factor(0.9f);
+            decltype(sites){}.swap(sites);
+            decltype(next){}.swap(next);
+        }
         void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site) {
             u32& head = heads[target.Value()];
             sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 62));

@@ -2111,6 +2111,69 @@ void A64EmitX64::ClearCache() {
     reloc_entries.clear();
 }
 
+size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
+    std::unique_lock lock{shared_mutex};
+    if (block_descriptors.empty()) {
+        return 0;
+    }
+    const u8* lo = nullptr;
+    const u8* hi = nullptr;
+    for (const auto& [desc, bd] : block_descriptors) {
+        lf_map.Set(desc.Value(), nullptr);
+        const u8* e = static_cast<const u8*>(bd.entrypoint);
+        if (!lo || e < lo) {
+            lo = e;
+        }
+        if (e + bd.size > hi) {
+            hi = e + bd.size;
+        }
+    }
+    decltype(block_descriptors){}.swap(block_descriptors);
+    block_descriptors.max_load_factor(0.9f);
+    patch_information.Release();
+    block_ranges.ClearCache();
+    fastmem_patch_info.ClearDynamic();
+    decltype(fastmem_recompile_markers){}.swap(fastmem_recompile_markers);
+    decltype(reloc_entries){}.swap(reloc_entries);
+    ClearFastDispatchTable();
+    // Their code: the whole pages within [lo, hi) of the main slab, but those of pinned code (the interpreter stub).
+    // Live code is emitted after the static image, so lo is past it; new code goes on after the current end.
+    const u8* slab_lo = static_cast<const u8*>(code.GetCodeBegin());
+    const u8* slab_hi = code.MainCodeEnd();
+    if (lo < slab_lo) {
+        lo = slab_lo;
+    }
+    if (hi > slab_hi) {
+        hi = slab_hi;
+    }
+    constexpr uintptr_t kPg = 4096;
+    uintptr_t a = (reinterpret_cast<uintptr_t>(lo) + kPg - 1) & ~(kPg - 1);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(hi) & ~(kPg - 1);
+    std::vector<uintptr_t> keep;
+    for (CodePtr p : pinned) {
+        const uintptr_t q = reinterpret_cast<uintptr_t>(p) & ~(kPg - 1);
+        keep.push_back(q);
+        keep.push_back(q + kPg);  // a stub that crosses a page
+    }
+    std::sort(keep.begin(), keep.end());
+    size_t released = 0;
+    for (const uintptr_t k : keep) {
+        if (k < a || k >= b) {
+            continue;
+        }
+        if (k > a) {
+            madvise(reinterpret_cast<void*>(a), k - a, MADV_DONTNEED);
+            released += k - a;
+        }
+        a = k + kPg;
+    }
+    if (a < b) {
+        madvise(reinterpret_cast<void*>(a), b - a, MADV_DONTNEED);
+        released += b - a;
+    }
+    return released;
+}
+
 bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
     auto locations = block_ranges.InvalidateRanges(ranges);
     if (static_image.active) {
