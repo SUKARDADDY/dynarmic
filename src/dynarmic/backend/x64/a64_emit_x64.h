@@ -276,13 +276,17 @@ protected:
     tsl::robin_set<u64> checked_blocks;
     // x86Sim Perf 1d: the image block containing a host address, without a scan of every block (OnFastmemFault).
     // The image's blocks are sorted by guest PC and a library's blocks share a slot of the code, so consecutive groups
-    // of kStaticGroup blocks span narrow code ranges: [lo, hi) per group, built on first use (~1.6K groups, 26 KB).
-    // A block containing the address belongs to a group whose range contains it, so only those groups are scanned.
-    static constexpr size_t kStaticGroup = 4096;
+    // of kStaticGroup blocks span narrow code ranges: [lo, hi) per group. They come with the mapped .idx (~350 KB for
+    // 11M blocks): built by each process on its first use they read the whole block array (~180 MB), under the emitter
+    // lock. A block containing the address belongs to a group whose range contains it, so only those are scanned.
+    static constexpr size_t kStaticGroup = 256;
     struct StaticGroup {
         u32 lo, hi;
     };
-    std::vector<StaticGroup> static_groups;
+    const StaticGroup* static_groups = nullptr;  // in the .idx, or own_groups; null: not built yet
+    std::vector<StaticGroup> own_groups;         // without a mapped .idx
+    size_t StaticGroupCount() const { return (static_image.n_blocks + kStaticGroup - 1) / kStaticGroup; }
+    std::vector<StaticGroup> BuildStaticGroups() const;
     std::optional<u64> StaticImageBlockAt(u64 off);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
