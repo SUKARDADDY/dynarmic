@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -23,8 +24,19 @@ namespace Dynarmic::A64 {
 template<typename Visitor>
 using Matcher = Decoder::Matcher<Visitor, u32>;
 
+/// The matchers, most specific first, and for each fast lookup index the ones that can match it, in that order:
+/// entries[first[i]] to entries[first[i + 1]].
 template<typename Visitor>
-using DecodeTable = std::array<std::vector<Matcher<Visitor>>, 0x1000>;
+struct DecodeTable {
+    struct Entry {
+        u32 mask;
+        u32 expected;
+        const Matcher<Visitor>* matcher;
+    };
+    std::vector<Matcher<Visitor>> matchers;
+    std::array<u32, 0x1001> first{};
+    std::vector<Entry> entries;
+};
 
 namespace detail {
 inline size_t ToFastLookupIndex(u32 instruction) {
@@ -56,16 +68,30 @@ DecodeTable<V> GetDecodeTable() {
         return comes_first.count(matcher.GetName()) > 0;
     });
 
-    DecodeTable<V> table{};
-    for (size_t i = 0; i < table.size(); ++i) {
-        for (auto matcher : list) {
-            const auto expect = detail::ToFastLookupIndex(matcher.GetExpected());
-            const auto mask = detail::ToFastLookupIndex(matcher.GetMask());
-            if ((i & mask) == expect) {
-                table[i].push_back(matcher);
+    DecodeTable<V> table;
+    table.matchers = std::move(list);
+
+    // Every process builds this table before its first translation, so a matcher visits only the indices it can match
+    // (its fixed index bits with every value of the others) and is never copied.
+    const auto for_each_index = [&table](auto fn) {
+        for (const auto& matcher : table.matchers) {
+            const size_t expect = detail::ToFastLookupIndex(matcher.GetExpected());
+            const size_t free_bits = ~detail::ToFastLookupIndex(matcher.GetMask()) & 0xFFF;
+            for (size_t bits = free_bits;; bits = (bits - 1) & free_bits) {
+                fn(expect | bits, matcher);
+                if (bits == 0) {
+                    break;
+                }
             }
         }
-    }
+    };
+    for_each_index([&table](size_t i, const auto&) { table.first[i + 1]++; });
+    std::partial_sum(table.first.begin(), table.first.end(), table.first.begin());
+    table.entries.resize(table.first.back());
+    auto next = table.first;
+    for_each_index([&](size_t i, const auto& matcher) {
+        table.entries[next[i]++] = {matcher.GetMask(), matcher.GetExpected(), &matcher};
+    });
     return table;
 }
 
@@ -73,11 +99,14 @@ template<typename V>
 std::optional<std::reference_wrapper<const Matcher<V>>> Decode(u32 instruction) {
     static const auto table = GetDecodeTable<V>();
 
-    const auto matches_instruction = [instruction](const auto& matcher) { return matcher.Matches(instruction); };
-
-    const auto& subtable = table[detail::ToFastLookupIndex(instruction)];
-    auto iter = std::find_if(subtable.begin(), subtable.end(), matches_instruction);
-    return iter != subtable.end() ? std::optional<std::reference_wrapper<const Matcher<V>>>(*iter) : std::nullopt;
+    const size_t index = detail::ToFastLookupIndex(instruction);
+    for (u32 i = table.first[index]; i < table.first[index + 1]; i++) {
+        const auto& entry = table.entries[i];
+        if ((instruction & entry.mask) == entry.expected) {
+            return *entry.matcher;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace Dynarmic::A64
