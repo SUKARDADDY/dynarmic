@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <sched.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ctime>
@@ -649,6 +650,18 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
 namespace {
 
+// <base>.tmp.<pid>.<random>: every phone has its own pid namespace, so the same program has the same pid in each
+// (x86sim#843). Open it with O_EXCL.
+std::string UniqueTmpPath(const std::string& base) {
+    u64 rnd = 0;
+    if (getrandom(&rnd, sizeof rnd, 0) != static_cast<ssize_t>(sizeof rnd)) {
+        rnd = 0;
+    }
+    char suf[48];
+    std::snprintf(suf, sizeof suf, ".tmp.%d.%016llx", static_cast<int>(getpid()), static_cast<unsigned long long>(rnd));
+    return base + suf;
+}
+
 // A64JC04: reloc table + fastmem sites with callback rebound by fallback key (not absolute prelude addr).
 // A64JC05: also persist the x86 constant pool (RIP targets from movi/FP immediates).
 // A64JC06: block link sites (target, site offset, kind) so loaded blocks are linked, not dispatched (Speed 5).
@@ -969,21 +982,33 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     hdr.const_pool_used = pool.size();
     lock.unlock();
 
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        return 0;
+    FILE* f = nullptr;
+    {
+        const int wfd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (wfd < 0) {
+            return 0;
+        }
+        f = fdopen(wfd, "wb");
+        if (!f) {
+            close(wfd);
+            unlink(path.c_str());
+            return 0;
+        }
     }
-    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || (chunk && std::fwrite(&base_off, 8, 1, f) != 1)) {
+    auto fail_close = [&]() -> size_t {
         std::fclose(f);
+        unlink(path.c_str());
         return 0;
+    };
+    if (std::fwrite(&hdr, sizeof hdr, 1, f) != 1 || (chunk && std::fwrite(&base_off, 8, 1, f) != 1)) {
+        return fail_close();
     }
     for (const auto& e : entries) {
         const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
         const u64 sz = e.size;
         const u64 desc = e.location_descriptor;
         if (std::fwrite(&desc, 8, 1, f) != 1 || std::fwrite(&off, 8, 1, f) != 1 || std::fwrite(&sz, 8, 1, f) != 1) {
-            std::fclose(f);
-            return 0;
+            return fail_close();
         }
     }
     for (const auto& r : relocs) {
@@ -991,31 +1016,31 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         const u8 kind = static_cast<u8>(r.kind);
         if (std::fwrite(&off, 4, 1, f) != 1 || std::fwrite(&kind, 1, 1, f) != 1 ||
             std::fwrite("\0\0\0", 1, 3, f) != 3) {
-            std::fclose(f);
-            return 0;
+            return fail_close();
         }
     }
     for (const auto& fm : fm_entries) {
         if (std::fwrite(&fm, sizeof fm, 1, f) != 1) {
-            std::fclose(f);
-            return 0;
+            return fail_close();
         }
     }
     if (!links.empty() && std::fwrite(links.data(), sizeof(LinkPersist), links.size(), f) != links.size()) {
-        std::fclose(f);
-        return 0;
+        return fail_close();
     }
     if (std::fwrite(slab.data(), 1, slab.size(), f) != slab.size()) {
-        std::fclose(f);
-        return 0;
+        return fail_close();
     }
     if (hdr.const_pool_used) {
         if (std::fwrite(pool.data(), 1, pool.size(), f) != pool.size()) {
-            std::fclose(f);
-            return 0;
+            return fail_close();
         }
     }
-    std::fclose(f);
+    const bool flushed = std::fflush(f) == 0;
+    const bool closed = std::fclose(f) == 0;
+    if (!flushed || !closed) {
+        unlink(path.c_str());
+        return 0;
+    }
     if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
         size_t gap = 0;
         for (bool p : in_persisted) {
@@ -1157,7 +1182,7 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
     const std::string file = aot_path + hex;
     int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        const std::string tmp = file + ".tmp." + std::to_string(getpid());
+        const std::string tmp = UniqueTmpPath(file);
         const int w = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (w < 0) {
             return;
@@ -1204,8 +1229,8 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
 // until their processes exit). X86SIM_A64_AOT_HUGE=0: map the .map file itself as before.
 // Speed 34: fills hp (huge-page tmpfs copy of the .map) from mfd; false when it failed or got small pages.
 bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 len) {
-    const std::string tmp = hp + ".tmp." + std::to_string(getpid());
-    // O_EXCL: callers may not hold the layout lock (#447), and phones' pid namespaces can repeat a pid
+    const std::string tmp = UniqueTmpPath(hp);
+    // O_EXCL + 64-bit random suffix: safe across overlapping PID namespaces (#447)
     const int w = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (w < 0) {
         return false;
@@ -1870,8 +1895,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     // First process with this layout: write the relocated, linked code for the next ones (ASLR off only; with ASLR
     // every process has its own layout), then map it over our private copy so this process shares it too.
     if (!mapped && !map_path.empty() && (personality(0xffffffff) & ADDR_NO_RANDOMIZE) && end_u64 > floor_u) {
-        const std::string tmp = map_path + ".tmp." + std::to_string(getpid());
-        const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        const std::string tmp = UniqueTmpPath(map_path);
+        const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (wfd >= 0) {
             const u64 len = end_u64 - floor_u;
             u64 done = 0;
@@ -1977,17 +2002,23 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     };
     int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0 && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {
-        const std::string tmp = idx_path + ".tmp." + std::to_string(getpid());
-        if (FILE* w = std::fopen(tmp.c_str(), "wb")) {
-            bool ok = std::fwrite(&h, sizeof h, 1, w) == 1;
-            ok = ok && std::fwrite(cbs.data(), 8, cbs.size(), w) == cbs.size();
-            ok = ok && std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w) == h.n_blocks;
-            ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
-            ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
-            ok = ok && std::fwrite(own_groups.data(), sizeof(StaticGroup), own_groups.size(), w) == own_groups.size();
-            ok = std::fclose(w) == 0 && ok;
-            if (ok) {
-                (void)link(tmp.c_str(), idx_path.c_str());
+        const std::string tmp = UniqueTmpPath(idx_path);
+        const int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (wfd >= 0) {
+            if (FILE* w = fdopen(wfd, "wb")) {
+                bool ok = std::fwrite(&h, sizeof h, 1, w) == 1;
+                ok = ok && std::fwrite(cbs.data(), 8, cbs.size(), w) == cbs.size();
+                ok = ok && std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w) == h.n_blocks;
+                ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
+                ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
+                ok = ok && std::fwrite(own_groups.data(), sizeof(StaticGroup), own_groups.size(), w) == own_groups.size();
+                const bool flushed = std::fflush(w) == 0;
+                const bool closed = std::fclose(w) == 0;
+                if (ok && flushed && closed) {
+                    (void)link(tmp.c_str(), idx_path.c_str());
+                }
+            } else {
+                close(wfd);
             }
             unlink(tmp.c_str());
         }
