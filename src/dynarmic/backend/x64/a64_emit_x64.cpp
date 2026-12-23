@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <sched.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ctime>
@@ -649,6 +650,18 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
 
 namespace {
 
+// <base>.tmp.<pid>.<random>: every phone has its own pid namespace, so the same program has the same pid in each
+// (x86sim#843). Open it with O_EXCL.
+std::string UniqueTmpPath(const std::string& base) {
+    u64 rnd = 0;
+    if (getrandom(&rnd, sizeof rnd, 0) != static_cast<ssize_t>(sizeof rnd)) {
+        rnd = 0;
+    }
+    char suf[48];
+    std::snprintf(suf, sizeof suf, ".tmp.%d.%016llx", static_cast<int>(getpid()), static_cast<unsigned long long>(rnd));
+    return base + suf;
+}
+
 // A64JC04: reloc table + fastmem sites with callback rebound by fallback key (not absolute prelude addr).
 // A64JC05: also persist the x86 constant pool (RIP targets from movi/FP immediates).
 // A64JC06: block link sites (target, site offset, kind) so loaded blocks are linked, not dispatched (Speed 5).
@@ -1151,27 +1164,6 @@ namespace {
 // ~26 image processes). Content-addressed <aot>.prelude.<hash>: the first process publishes its bytes, the others map
 // the file MAP_PRIVATE over their identical copy (a page written later becomes private again). Layout differences (the
 // FastDispatch mask of apps vs daemons, a table that missed its fixed address) just give another file or no sharing.
-std::string UniqueTmpPath(const std::string& base) {
-    static std::atomic<u64> seq{0};
-    u64 rnd = 0;
-#ifdef SYS_getrandom
-    if (syscall(SYS_getrandom, &rnd, sizeof rnd, 0) != static_cast<ssize_t>(sizeof rnd)) {
-        rnd = 0;
-    }
-#endif
-    if (!rnd) {
-        timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        rnd = (static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec)) ^
-              (reinterpret_cast<u64>(&ts) * 0x9e3779b97f4a7c15ull) ^
-              (static_cast<u64>(syscall(SYS_gettid)) << 32) ^
-              seq.fetch_add(1, std::memory_order_relaxed);
-    }
-    char suf[48];
-    std::snprintf(suf, sizeof suf, ".tmp.%d.%016llx", static_cast<int>(getpid()), static_cast<unsigned long long>(rnd));
-    return base + suf;
-}
-
 // X86SIM_A64_PRELUDE_SHARE=0 turns it off.
 void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
     if (hi <= lo || (std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0)) {
