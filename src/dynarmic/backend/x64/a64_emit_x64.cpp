@@ -1227,8 +1227,8 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
 // read faults map whole PMDs (the code region base is 2 MB aligned, so addresses and file offsets agree mod 2 MB).
 // One copy per layout name; others in the directory are dropped when a new one is built (mapped ones stay alive
 // until their processes exit). X86SIM_A64_AOT_HUGE=0: map the .map file itself as before.
-// Speed 34: fills hp (huge-page tmpfs copy of the .map) from mfd; false when it failed or got small pages.
-bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 len) {
+// Speed 34: fills hp (huge-page tmpfs copy of the .map, after pad bytes: HugeImageFd) from mfd; false when it failed or got small pages.
+bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, u64 pad, u64 len) {
     const std::string tmp = UniqueTmpPath(hp);
     // O_EXCL + 64-bit random suffix: safe across overlapping PID namespaces (#447)
     const int w = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
@@ -1240,9 +1240,9 @@ bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, 
     ok = m != MAP_FAILED;
     if (ok) {
         madvise(m, len, MADV_HUGEPAGE);
-        u64 done = 0;
+        u64 done = pad;
         while (done < len) {
-            const ssize_t n = pread(mfd, static_cast<u8*>(m) + done, std::min<u64>(len - done, 64ull << 20), static_cast<off_t>(done));
+            const ssize_t n = pread(mfd, static_cast<u8*>(m) + done, std::min<u64>(len - done, 64ull << 20), static_cast<off_t>(done - pad));
             if (n <= 0) {
                 break;
             }
@@ -1250,8 +1250,10 @@ bool BuildHugeCopy(const std::string& map_path, int mfd, const std::string& hp, 
         }
         ok = done == len;
 #ifdef MADV_COLLAPSE
-        if (ok) {
-            madvise(m, len, MADV_COLLAPSE);  // best effort: folios the fault path left small
+        // best effort: folios the fault path left small, one 2 MB range at a time (a range the kernel finds no page for
+        // ends the whole call)
+        for (u64 o = 0; ok && o + (u64(2) << 20) <= len; o += u64(2) << 20) {
+            madvise(static_cast<u8*>(m) + o, u64(2) << 20, MADV_COLLAPSE);
         }
 #endif
         // keep the copy only when most of it is huge folios (PMD-mapped through this mapping); a 4 KB copy would just
@@ -1360,9 +1362,10 @@ int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
     // Speed 35: the copy no longer runs in a guest. The first process that finds no copy (and no fresh build marker)
     // starts linux/arm64jit's a64hugecopy next to libarm64jit.so (its own Linux process, detached) and maps the .map
     // itself, like every process until the copy is linked in. Speed 34's foreground copy (2-5 s in the first open after
-    // an image change, under the layout lock) is opt-in: X86SIM_A64_AOT_HUGE_FG=1.
+    // an image change, under the layout lock) is opt-in: X86SIM_A64_AOT_HUGE_FG=1. ikernel's: every guest process
+    // inherits the mapping of the first one, which so has to be the copy's.
     static const bool fg = [] { const char* e = std::getenv("X86SIM_A64_AOT_HUGE_FG"); return e && std::atoi(e) == 1; }();
-    if (!fg || pad) {  // the foreground copy has no pad
+    if (!fg) {
         SpawnHugeCopy(map_path, hp, pad);
         return -1;
     }
@@ -1375,7 +1378,7 @@ int HugeImageFd(const std::string& map_path, int mfd, u64 pad) {
         }
         closedir(dp);
     }
-    if (!BuildHugeCopy(map_path, mfd, hp, len)) {
+    if (!BuildHugeCopy(map_path, mfd, hp, pad, len)) {
         return -1;
     }
     return open(hp.c_str(), O_RDONLY | O_CLOEXEC);
