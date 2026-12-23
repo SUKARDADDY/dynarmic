@@ -229,12 +229,33 @@ void EmitX64::EmitVectorGetElement16(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(inst, dest);
 }
 
+// Whether the next instruction that reads inst's value is a scalar floating-point operation: it wants the value in
+// an XMM register, where a vector's element 0 already is
+static bool NextReaderIsFP(const EmitContext& ctx, IR::Inst* inst) {
+    size_t left = 32;
+    for (auto it = std::next(IR::Block::iterator{*inst}); it != ctx.block.end() && left != 0; ++it, --left) {
+        for (size_t i = 0; i < it->NumArgs(); ++i) {
+            const IR::Value arg = it->GetArg(i);
+            if (!arg.IsEmpty() && !arg.IsImmediate() && arg.GetInst() == inst) {
+                return it->GetOpcode() >= IR::Opcode::FPAbs16 && it->GetOpcode() < IR::Opcode::FPFixedU16ToSingle;
+            }
+        }
+    }
+    return false;
+}
+
 void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    // TODO: DefineValue directly on Argument for index == 0
+    if (index == 0 && code.HasHostFeature(HostFeature::SSE41) && NextReaderIsFP(ctx, inst)) {
+        const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+        code.insertps(result, source, 0b00001110);  // the other elements zero
+        ctx.reg_alloc.DefineValue(inst, result);
+        return;
+    }
 
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr().cvt32();
 
@@ -256,7 +277,13 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0) {
-        // TODO: DefineValue directly on Argument for index == 0
+        if (NextReaderIsFP(ctx, inst)) {
+            const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            code.movq(result, source);
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
         const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr().cvt64();
         const Xbyak::Xmm source = ctx.reg_alloc.UseXmm(args[0]);
         code.movq(dest, source);
