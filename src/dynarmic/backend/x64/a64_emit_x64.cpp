@@ -2170,6 +2170,21 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
             hi = e + bd.size;
         }
     }
+    if (static_image.active) {
+        // A block that replaced a dead one of the image is linked from the image's code (PatchStaticSites): back to
+        // the dispatcher, or those jumps go on into the pages released below.
+        const CodePtr save_code_ptr = code.getCurr();
+        code.EnableWriting();
+        patching = true;
+        for (const auto& [desc, bd] : block_descriptors) {
+            if (static_image.Index(desc.Value()) < static_image.n_blocks) {
+                PatchStaticSites(desc, nullptr);
+            }
+        }
+        patching = false;
+        code.SetCodePtr(save_code_ptr);
+        code.DisableWriting();
+    }
     decltype(block_descriptors){}.swap(block_descriptors);
     block_descriptors.max_load_factor(0.9f);
     patch_information.Release();
