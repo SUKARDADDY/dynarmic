@@ -1420,15 +1420,20 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     if (!f) {
         return 0;
     }
-    PersistHeader hdr{};
-    if (std::fread(&hdr, sizeof hdr, 1, f) != 1) {
+    const auto refuse = [&](const char* why) -> size_t {
+        if (std::getenv("X86SIM_A64_JITCACHE_DEBUG")) {
+            std::fprintf(stderr, "a64jitcache: %s refused: %s\n", path.c_str(), why);
+        }
         std::fclose(f);
         return 0;
+    };
+    PersistHeader hdr{};
+    if (std::fread(&hdr, sizeof hdr, 1, f) != 1) {
+        return refuse("no header");
     }
     if (std::memcmp(hdr.magic, kPersistMagic, 8) != 0 || hdr.build_id != build_id ||
         std::memcmp(hdr.uuid, cache_uuid, 16) != 0) {
-        std::fclose(f);
-        return 0;
+        return refuse("another format, build or shared cache");
     }
     u8* begin = const_cast<u8*>(static_cast<const u8*>(code.GetCodeBegin()));
     const u64 prelude_size = reinterpret_cast<u64>(begin) - reinterpret_cast<u64>(code.getCode());
@@ -1452,8 +1457,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                      static_cast<unsigned long long>(hdr.n_fastmem));
     }
     if (hdr.code_size == 0 || hdr.code_size > code.SpaceRemaining()) {
-        std::fclose(f);
-        return 0;
+        return refuse("no code, or more than the code cache holds");
     }
 
     const long data_off = std::ftell(f);
@@ -1482,15 +1486,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         const bool old_set = hdr.old_bases[k] != 0;
         const bool new_set = new_bases[k] != 0;
         if (old_set != new_set) {
-            // Terminal handlers / FD table / code begin must always be present when used.
-            if (k <= static_cast<size_t>(RelocKind::FastDispatchTable) ||
-                k == static_cast<size_t>(RelocKind::CallbackThis)) {
-                std::fclose(f);
-                return 0;
-            }
-            // Objc counters: allow both-null; if only one side has them, refuse.
-            std::fclose(f);
-            return 0;
+            return refuse("a base address only one side has");
         }
     }
 
