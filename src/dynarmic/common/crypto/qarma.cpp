@@ -159,7 +159,8 @@ __attribute__((target("ssse3"))) u64 Qarma5Ssse3(u64 data, u64 modifier, u64 key
 
     for (size_t round = 0; round < round_constants.size(); ++round) {
         state = add(state, add(low, add(tweaks[round], Cells(round_constants[round]))));
-        if (round != 0) state = MixCells(_mm_shuffle_epi8(state, forward));
+        if (round != 0)
+            state = MixCells(_mm_shuffle_epi8(state, forward));
         state = _mm_shuffle_epi8(box, state);
         const __m128i t = _mm_shuffle_epi8(tweaks[round], tweak_order);
         tweaks[round + 1] = _mm_or_si128(_mm_andnot_si128(advances, t), _mm_and_si128(advances, _mm_shuffle_epi8(lfsr, t)));
@@ -173,7 +174,8 @@ __attribute__((target("ssse3"))) u64 Qarma5Ssse3(u64 data, u64 modifier, u64 key
 
     for (size_t round = round_constants.size(); round-- != 0;) {
         state = _mm_shuffle_epi8(inverse_box, state);
-        if (round != 0) state = _mm_shuffle_epi8(MixCells(state), inverse);
+        if (round != 0)
+            state = _mm_shuffle_epi8(MixCells(state), inverse);
         state = add(state, add(low, add(tweaks[round], Cells(round_constants[round] ^ alpha))));
     }
     return Pack(add(state, reflected));
@@ -187,7 +189,8 @@ __attribute__((target("ssse3"))) u64 Qarma5Ssse3(u64 data, u64 modifier, u64 key
 u64 Qarma5GenericCode(u64 data, u64 modifier, const std::array<u64, 2>* key) {
 #ifdef DYNARMIC_QARMA_SSSE3
     static const bool ssse3 = __builtin_cpu_supports("ssse3");
-    if (ssse3) return Qarma5Ssse3(data, modifier, (*key)[0], (*key)[1]) & 0xffff'ffff'0000'0000;
+    if (ssse3)
+        return Qarma5Ssse3(data, modifier, (*key)[0], (*key)[1]) & 0xffff'ffff'0000'0000;
 #endif
     return Qarma5(data, modifier, (*key)[0], (*key)[1]) & 0xffff'ffff'0000'0000;
 }
