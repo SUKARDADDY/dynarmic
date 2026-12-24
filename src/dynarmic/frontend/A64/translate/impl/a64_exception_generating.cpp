@@ -32,10 +32,10 @@ bool TranslatorVisitor::SVC(Imm<16> imm16) {
         return false;
     }
 
-    ir.PushRSB(ir.current_location->AdvancePC(4));
+    // x86Sim: no return prediction: a push here would take the slot of the call this function returns from (same SP)
     ir.SetPC(ir.Imm64(next_pc));
     ir.CallSupervisor(imm16.ZeroExtend());
-    ir.SetTerm(IR::Term::CheckHalt{IR::Term::PopRSBHint{}});
+    ir.SetTerm(IR::Term::CheckHalt{IR::Term::FastDispatchHint{}});
     return false;
 }
 

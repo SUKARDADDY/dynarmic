@@ -56,6 +56,10 @@ using VectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T>>
 template<typename T>
 using HalfVectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T> / 2>;
 
+// x86Sim: when a NZCV that is in the host flags only has to be stored: where it is set (the flags or the block's recipe),
+// or on the way out through the block's If terminal, as each side needs it (Term::LinkBlock::nzcv_need), or never
+enum class NzcvStore { Now, RecipeNow, AtExit, Never };
+
 struct EmitContext {
     EmitContext(RegAlloc& reg_alloc, IR::Block& block);
     virtual ~EmitContext();
@@ -71,52 +75,92 @@ struct EmitContext {
 
     std::vector<std::function<void()>> deferred_emits;
 
-    // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The
-    // add emits nothing (its value is base's register) and each access is [base + imm] (A64EmitX64::FoldAddresses).
-    std::vector<std::pair<const IR::Inst*, s32>> folded_adds;
-    s32 FoldedDisp(const IR::Value& v) const {
-        if (folded_adds.empty() || v.IsImmediate()) {
-            return 0;
-        }
-        const IR::Inst* i = v.GetInst();
-        for (const auto& [a, d] : folded_adds) {
-            if (a == i) {
-                return d;
-            }
-        }
-        return 0;
-    }
-    // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
-    // and moves keep all 64 bits)
-    static bool IsZeroExtended32(const IR::Value& v) {
+    // x86Sim: the op being emitted leaves the NZCV of its GetNZCVFromOp in the host flags only, in the sub form
+    // (nzcv_util.h); the SetNZCV right after them is the only use and stores it when something needs the stored word
+    bool nzcv_in_host_flags = false;
+    // x86Sim: ... and it is a logical operation none of whose readers use the borrow (always 1: the guest's C is 0): the
+    // host's CF stays 0, and the store sets it in the word
+    bool nzcv_borrow_implied = false;
+    // x86Sim: ... and its V is 0 whatever the operands are: stored with S set in place of L
+    bool nzcv_no_overflow = false;
+
+    // x86Sim: the value whose computation left ZF = (value == 0), while only moves were emitted since: IsZero needs no test
+    const IR::Inst* zf_value = nullptr;
+    bool ZeroFlagIsOf(const IR::Value& v) const { return !v.IsImmediate() && v.GetInst() == zf_value; }
+
+    // x86Sim: a vector whose bits 64-127 its producer cleared (movq, or a load of 8 bytes)
+    static bool IsZeroUpper(const IR::Value& v) {
         if (v.IsImmediate()) {
             return false;
         }
         switch (v.GetInst()->GetOpcode()) {
+        case IR::Opcode::VectorZeroUpper:
+        case IR::Opcode::ZeroExtendLongToQuad:
+        case IR::Opcode::A64GetS:
+        case IR::Opcode::A64GetD:
+            return true;
+        default:
+            return false;
+        }
+    }
+    // x86Sim: a value that was loaded with the extension its user (this argument's) stands for (IR::Inst::LoadAs)
+    static bool IsLoadedAs(const IR::Value& v, IR::Inst::LoadAs as) {
+        return !v.IsImmediate() && v.GetInst()->GetLoadAs() == as;
+    }
+    // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
+    // and moves keep all 64 bits), or a U8 / U16 one read from memory with movzx
+    static bool IsZeroExtended32(const IR::Value& v) {
+        if (v.IsImmediate()) {
+            return false;
+        }
+        const IR::Inst* i = v.GetInst();
+        if (i->HasBackendFlag(IR::Inst::kUpperBitsUnknown) || i->HasBackendFlag(IR::Inst::kLowPartInPlace)) {
+            return false;
+        }
+        switch (i->GetOpcode()) {
         case IR::Opcode::A64GetW:
         case IR::Opcode::A64ReadMemory8:
         case IR::Opcode::A64ReadMemory16:
         case IR::Opcode::A64ReadMemory32:
         case IR::Opcode::Add32:
         case IR::Opcode::Sub32:
+        case IR::Opcode::Mul32:
+        case IR::Opcode::UnsignedDiv32:
         case IR::Opcode::And32:
+        case IR::Opcode::AndNot32:
         case IR::Opcode::Or32:
         case IR::Opcode::Eor32:
+        case IR::Opcode::Not32:
         case IR::Opcode::ConditionalSelect32:
+        case IR::Opcode::LeastSignificantWord:
+        case IR::Opcode::MostSignificantWord:
+        case IR::Opcode::ReplicateBit32:
+        case IR::Opcode::ByteReverseWord:
+        case IR::Opcode::CountLeadingZeros32:
+        case IR::Opcode::CountTrailingZeros32:
+        case IR::Opcode::ReverseBits32:
+        case IR::Opcode::SignExtendByteToWord:
+        case IR::Opcode::SignExtendHalfToWord:
         case IR::Opcode::ZeroExtendByteToWord:
         case IR::Opcode::ZeroExtendHalfToWord:
+        case IR::Opcode::A64ExclusiveWriteMemory8:
+        case IR::Opcode::A64ExclusiveWriteMemory16:
+        case IR::Opcode::A64ExclusiveWriteMemory32:
+        case IR::Opcode::A64ExclusiveWriteMemory64:
+        case IR::Opcode::A64ExclusiveWriteMemory128:
             return true;
+        case IR::Opcode::LogicalShiftLeft32:
+        case IR::Opcode::LogicalShiftRight32:
+        case IR::Opcode::ArithmeticShiftRight32:
+        case IR::Opcode::RotateRight32:
+        case IR::Opcode::LogicalShiftLeftMasked32:
+        case IR::Opcode::LogicalShiftRightMasked32:
+        case IR::Opcode::ArithmeticShiftRightMasked32:
+            // by a constant other than 0: a 32-bit shift that writes its register
+            return i->GetArg(1).IsImmediate() && (i->GetArg(1).GetImmediateAsU64() & 31) != 0;
         default:
             return false;
         }
-    }
-    bool IsFoldedAdd(const IR::Inst* i) const {
-        for (const auto& [a, d] : folded_adds) {
-            if (a == i) {
-                return true;
-            }
-        }
-        return false;
     }
 };
 
@@ -193,12 +237,26 @@ protected:
     void EmitAddCycles(size_t cycles);
     Xbyak::Label EmitCond(IR::Cond cond);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
-    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
+    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target, bool loc_desc_loaded = false);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
     std::optional<Xbyak::Reg32> nzcv_pinned;
-    // x86Sim Perf 21: the host flags still are the guest NZCV just stored (SetNZCV of the flags captured right after
-    // the last arithmetic, nothing emitted since): EmitCond branches on them directly
+    // x86Sim Perf 21: the host flags still are the guest NZCV just set (SetNZCV right after the arithmetic, nothing that
+    // changes them emitted since), in the sub form: EmitCond branches on them directly
     bool host_flags_hold_nzcv = false;
+    // x86Sim: for the SetNZCV being emitted, or the last one
+    NzcvStore nzcv_store = NzcvStore::Now;
+    // x86Sim: the host condition (the low nibble of jcc / setcc / cmovcc) for cond on host flags in the sub form
+    static u8 HostCond(IR::Cond cond);
+    // x86Sim: tests the stored NZCV word (sub form) for cond and returns the host condition that is true when cond is.
+    // tmp is needed when TestNeedsTmp says so
+    u8 TestStoredNzcv(IR::Cond cond, Xbyak::Reg32 tmp);
+    bool TestNeedsTmp(IR::Cond cond) const;
+    // x86Sim: bit 0 of tmp = L of the stored word (the other bits: anything)
+    void EmitStoredL(Xbyak::Reg32 tmp);
+    // x86Sim: whether the stored word has L or S (nzcv_util.h): known after a store in the same block
+    enum class StoredL { Unknown, InBit0, IsN };
+    StoredL stored_l = StoredL::Unknown;
+    void EmitConditionalSelect(EmitContext& ctx, IR::Inst* inst, int bitsize);
     // x86Sim Perf 22: ZF is the check bit just set (SetCheckBit of an IsZero emitted right before, nothing since)
     bool host_zf_is_check_bit = false;
     // x86Sim: CF is the check bit just set (SetCheckBit of a TestBit emitted right before, nothing since)
@@ -206,10 +264,6 @@ protected:
     // x86Sim: the IsZero / TestBit being emitted only feeds the SetCheckBit right after it, which is the block's last
     // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
     bool check_bit_flag_only = false;
-    // x86Sim: whether the host flags as Perf 21 leaves them (C not inverted) answer cond directly (not HI / LS)
-    static bool HostFlagsCover(IR::Cond cond) {
-        return cond != IR::Cond::HI && cond != IR::Cond::LS;
-    }
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 
@@ -229,7 +283,7 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3 };
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, JCC = 4 };
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -247,7 +301,7 @@ protected:
         }
         void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site) {
             u32& head = heads[target.Value()];
-            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 62));
+            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
             next.push_back(head);
             head = static_cast<u32>(sites.size());
         }
@@ -256,14 +310,14 @@ protected:
         void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
             const auto it = heads.find(target.Value());
             for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
-                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 62), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(3) << 62)));
+                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)));
             }
         }
         template<typename F>
         void ForEach(F&& f) const {
             for (const auto& [target, head] : heads) {
                 for (u32 i = head; i; i = next[i - 1]) {
-                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 62), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(3) << 62)));
+                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)));
                 }
             }
         }
@@ -290,6 +344,7 @@ protected:
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
+    virtual void EmitPatchJcc(const IR::LocationDescriptor&, CodePtr) {}  // x86Sim: A64 only (A64EmitX64::EmitCondBranch)
 
     // State
     BlockOfCode& code;

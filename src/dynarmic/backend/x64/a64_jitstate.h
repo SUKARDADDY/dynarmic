@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 
 #include <mcl/stdint.hpp>
 
@@ -28,19 +29,25 @@ struct A64JitState {
     // (x16-x30 and sp took a 4-byte displacement each); every r15-relative offset is JSO(field).
     static constexpr std::ptrdiff_t kR15Bias = 128;
 
-    A64JitState() { ResetRSB(); }
-
     std::array<u64, 31> reg{};
     u64 sp = 0;
     u64 pc = 0;
 
-    u32 cpsr_nzcv = 0;
+    // x86Sim: in NZCV's sub form, or a recipe (nzcv_util.h)
+    static constexpr bool kNzcvSubForm = true;
+    u32 cpsr_nzcv = NZCV::sub_b_mask;
 
     u32 GetPstate() const {
-        return NZCV::FromX64(cpsr_nzcv);
+        return cpsr_nzcv & NZCV::recipe_mask ? NZCV::EvaluateRecipe(cpsr_nzcv, reg) : NZCV::FromSubForm(cpsr_nzcv);
+    }
+    /// x86Sim: before the host changes a guest register: a recipe is replaced by the flags it stands for
+    void EvaluateNzcv() {
+        if (cpsr_nzcv & NZCV::recipe_mask) {
+            SetPstate(GetPstate());
+        }
     }
     void SetPstate(u32 new_pstate) {
-        cpsr_nzcv = NZCV::ToX64(new_pstate);
+        cpsr_nzcv = NZCV::ToSubForm(new_pstate);
     }
 
     alignas(16) std::array<u64, 64> vec{};  // Extension registers.
@@ -53,17 +60,26 @@ struct A64JitState {
     // Exclusive state
     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
     u8 exclusive_state = 0;
+    // x86Sim: LDXR / STXR (emit_x64_memory.cpp.inc) address exclusive_state from r15 without kR15Bias: the flag they set
+    // and test is this byte, kR15Bias after the real one (CLREX and svc clear the real one). It was a byte of the return
+    // stack ring, and ResetRSB made it 0xFF. Kept apart and as it was: writing it must not touch a code pointer.
+    std::array<u8, kR15Bias - 1> exclusive_state_pad{};
+    u8 exclusive_state_unbiased = 0xFF;
 
-    // x86Sim Perf 6: 32 (was 8). Swift/ObjC call chains are deeper than 8: every return past the eighth level
-    // missed and went through the fast dispatch probe (~15% of SpringBoard during an app launch in the handlers).
-    static constexpr size_t RSBSize = 32;  // MUST be a power of 2.
-    static constexpr size_t RSBPtrMask = RSBSize - 1;
-    u32 rsb_ptr = 0;
-    std::array<u64, RSBSize> rsb_location_descriptors;
-    std::array<u64, RSBSize> rsb_codeptrs;
-    void ResetRSB() {
-        rsb_location_descriptors.fill(0xFFFFFFFFFFFFFFFFull);
-        rsb_codeptrs.fill(0);
+    // x86Sim: return prediction. A call stores {return PC, code of the block there} in the pair its SP selects; a return
+    // looks in the pair of its own SP (functions return with the SP they were called with) and jumps when that PC is
+    // X30. It replaced a 32-entry ring: no index to load, wrap and store, and a longjmp or a stack switch leaves nothing
+    // out of step. Only blocks with FPCR 0 use it, so the PC is the whole location. A pair without a prediction holds
+    // the handler that dispatches to X30: jumping to it is right whatever its PC is.
+    static constexpr size_t RSBSize = 512;  // u64s: 256 pairs (4 KB of stack). MUST be a power of 2.
+    static constexpr u32 RSBMask = (RSBSize / 2 - 1) * 16;  // SP -> byte offset of its pair
+    u32 rsb_ptr = 0;  // unused: the lab's score finds the table by this name
+    alignas(16) std::array<u64, RSBSize> rsb_codeptrs{};
+    void ResetRSB(const void* miss) {  // (another thread may do this: ClearCache)
+        __atomic_store_n(&exclusive_state_unbiased, u8(0xFF), __ATOMIC_RELAXED);
+        for (size_t i = 1; i < RSBSize; i += 2) {
+            __atomic_store_n(&rsb_codeptrs[i], reinterpret_cast<u64>(miss), __ATOMIC_RELAXED);
+        }
     }
 
     u32 fpsr_exc = 0;
@@ -84,6 +100,7 @@ struct A64JitState {
     // the code: TPIDR_EL0/TPIDRRO_EL0 locations and this thread's exclusive monitor slots.
     std::uint64_t* tpidr_el0_ptr = nullptr;
     const std::uint64_t* tpidrro_el0_ptr = nullptr;
+    std::uint64_t tpidrro_el0 = 0;  // its value, read when Run / Step starts (thread-specific data: one load, not two)
     void* excl_address_ptr = nullptr;
     void* excl_value_ptr = nullptr;
     // Shared across threads of one process; still live in JitState so persisted blocks load them
@@ -95,20 +112,25 @@ struct A64JitState {
     // shared by two threads, and without the lock one thread's STXR could compare against the other's LDXR value)
     alignas(16) std::uint64_t own_excl_value[2]{};
     std::uint64_t own_excl_address = 0;
-    // x86Sim Speed 25: return stack buffer under shared translations. Another thread's Invalidate/ClearCache bumps
-    // the shared invalidate_gen (*invalidate_gen_ptr); a pop whose rsb_gen differs drops this thread's entries and
-    // takes the FastDispatch path, so a stale code pointer is never jumped to (the same check-then-jump window as a
-    // FastDispatch entry).
+    // x86Sim Speed 25: return prediction under shared translations. An invalidation takes the blocks it drops out of every
+    // thread's pairs (A64EmitX64::ForgetReturns) and bumps the shared invalidate_gen (*invalidate_gen_ptr). A push that
+    // was between reading its code pointer and storing it can still leave one old pointer: a thread whose rsb_gen
+    // differs drops all its pairs where arm64 makes it see new code (svc, Run; ISB: the dispatcher's lookup).
     const volatile std::uint64_t* invalidate_gen_ptr = nullptr;
     std::uint64_t rsb_gen = 0;
     // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
     // that block code inlines (shared image code cannot embed it)
     std::uint32_t fd_mask = 0;
+    // x86Sim: pinned host registers (a bit per x86 number) an access to guest memory uses for something else right now
+    // (RegAlloc::BorrowPinned): their guest registers are in this state, not in the host registers
+    std::uint32_t pinned_in_state = 0;
 };
 
 #ifdef _MSC_VER
 #    pragma warning(pop)
 #endif
+
+static_assert(offsetof(A64JitState, exclusive_state_unbiased) == offsetof(A64JitState, exclusive_state) + A64JitState::kR15Bias);
 
 using CodePtr = const void*;
 

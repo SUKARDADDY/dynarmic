@@ -150,6 +150,36 @@ public:
     // hint: RegAlloc::ValueLocation checks that the location holds the value before it trusts it.
     std::uint8_t GetLocationHint() const { return location_hint; }
     void SetLocationHint(std::uint8_t hint) const { location_hint = hint; }
+    // x86Sim: what the x64 backend decided about this value before it emits the block (A64EmitX64::PlanValues)
+    enum BackendFlag : std::uint8_t {
+        kUpperBitsUnknown = 1,  // a U32 value that shares a register whose bits 32-63 are not zero
+        kLowPartInPlace = 2,    // LeastSignificantByte / Half / Word: its users read the low part of the source's register
+        kExtendedByUser = 4,    // ... and one of them zero-extends it
+        kOnState = 8,           // A64SetX / SetSP: its value is an operation on the register, done in the guest state. Sub64:
+                                // it is that operation (SUBS), argument 0 is the number of the register
+        kUpperHalfRead = 16,    // a vector: somebody looks at bits 64-127 (A64VectorHalvesPass, which also sets the next)
+        kReadInGpr = 32,        // a scalar: somebody reads it in a general-purpose register
+        kStoreLate = 64,        // A64SetX / SetW: replaced later in the block, only a fault before that sees it (PlanLateStores)
+    };
+    bool HasBackendFlag(BackendFlag f) const { return backend_flags & f; }
+    void SetBackendFlag(BackendFlag f) const { backend_flags |= f; }
+    void ClearBackendFlag(BackendFlag f) const { backend_flags &= static_cast<std::uint8_t>(~f); }
+    // the host register (HostLoc) of the pinned guest register this value is about to be written to, 0xff: none
+    std::uint8_t GetPinHint() const { return pin_hint; }
+    void SetPinHint(std::uint8_t loc) const { pin_hint = loc; }
+    // Add32 / Add64: argument 1 is shifted left by this many bits (0-3) by the LEA
+    std::uint8_t GetIndexShift() const { return index_shift; }
+    void SetIndexShift(std::uint8_t shift) { index_shift = shift; }
+    // A64ReadMemory8-64 (the same byte): what the only user would do to the value is part of the load, and the user does
+    // nothing then (A64EmitX64::PlanLoads)
+    enum class LoadAs : std::uint8_t {
+        Zext,    // (as any load)
+        Sext32,  // SignExtendByteToWord / HalfToWord
+        Sext64,  // SignExtendByteToLong / HalfToLong / WordToLong
+        Xmm,     // ZeroExtendLongToQuad (of ZeroExtendWordToLong)
+    };
+    LoadAs GetLoadAs() const { return IsSharedMemoryRead() ? static_cast<LoadAs>(index_shift) : LoadAs::Zext; }
+    void SetLoadAs(LoadAs as) { index_shift = static_cast<std::uint8_t>(as); }
 
 private:
     void Use(const Value& value);
@@ -159,6 +189,9 @@ private:
     unsigned use_count = 0;
     unsigned name = 0;
     mutable std::uint8_t location_hint = 0xff;  // in the padding before args
+    mutable std::uint8_t backend_flags = 0;
+    mutable std::uint8_t pin_hint = 0xff;
+    std::uint8_t index_shift = 0;
     std::array<Value, max_arg_count> args;
 
     // Linked list of pseudooperations associated with this instruction.

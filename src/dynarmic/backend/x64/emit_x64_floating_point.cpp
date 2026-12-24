@@ -1452,7 +1452,9 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
     //   2       0110     0100000100000000 = 0x4100
     //   3       0011     0000000100000001 = 0x0101
 
-    code.mov(nzcv, 0x0101'4100'8000'0100);
+    // x86Sim: in the sub form (nzcv_util.h): 0x0000, 0x8101, 0x4000, 0x0001
+
+    code.mov(nzcv, code.GetJitStateInfo().nzcv_sub_form ? 0x0001'4000'8101'0000 : 0x0101'4100'8000'0100);
     code.sete(cl);
     code.rcl(cl, 5);  // cl = ZF:CF:0000
     code.shr(nzcv, cl);
@@ -2115,6 +2117,7 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.vcvtusi2ss(result, result, from);
     } else {
         const Xbyak::Reg64 from = ctx.reg_alloc.UseScratchGpr(args[0]);
+        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();  // x86Sim: here, not on one path only: it may move a value
         code.pxor(result, result);
 
         Xbyak::Label negative;
@@ -2127,7 +2130,6 @@ void EmitX64::EmitFPFixedU64ToSingle(EmitContext& ctx, IR::Inst* inst) {
         code.jmp(end);
 
         code.L(negative);
-        const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr();
         code.mov(tmp, from);
         code.shr(tmp, 1);
         code.and_(from.cvt32(), 1);

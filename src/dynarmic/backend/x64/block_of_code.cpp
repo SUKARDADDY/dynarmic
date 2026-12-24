@@ -502,6 +502,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     if (jsi.r15_bias) {
         add(r15, static_cast<u32>(jsi.r15_bias));  // x86Sim Perf 20
     }
+    mov(rbx, ABI_PARAM2);
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -516,7 +517,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     or_(dword[r15 + jsi.offsetof_halt_reason], static_cast<u32>(HaltReason::Step));
 
     SwitchMxcsrOnEntry();
-    jmp(ABI_PARAM2);
+    jmp(rbx);
 
     // Dispatcher loop
 
@@ -524,25 +525,25 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[0] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller);
+    jne(return_to_caller, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller);
+        jng(return_to_caller, T_NEAR);
     }
-    cb.LookupBlock->EmitCall(*this);
+    LookupBlock();
     jmp(ABI_RETURN);
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
-    jne(return_to_caller_mxcsr_already_exited);
+    jne(return_to_caller_mxcsr_already_exited, T_NEAR);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
-        jng(return_to_caller_mxcsr_already_exited);
+        jng(return_to_caller_mxcsr_already_exited, T_NEAR);
     }
     SwitchMxcsrOnEntry();
-    cb.LookupBlock->EmitCall(*this);
+    LookupBlock();
     jmp(ABI_RETURN);
 
     align();
@@ -611,7 +612,13 @@ void BlockOfCode::UpdateTicks() {
 }
 
 void BlockOfCode::LookupBlock() {
+    if (cb.lookup_hook) {
+        cb.lookup_hook(*this, true);
+    }
     cb.LookupBlock->EmitCall(*this);
+    if (cb.lookup_hook) {
+        cb.lookup_hook(*this, false);
+    }
 }
 
 void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
@@ -663,6 +670,30 @@ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
         ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
         break;
     }
+}
+
+void BlockOfCode::j_cc(u8 cc, const Xbyak::Label& label, LabelType type) {
+    using C = Xbyak::CodeGenerator;
+    using F = void (C::*)(const Xbyak::Label&, LabelType);
+    static constexpr std::array<F, 16> f{&C::jo, &C::jno, &C::jb, &C::jae, &C::jz, &C::jnz, &C::jbe, &C::ja,
+                                         &C::js, &C::jns, &C::jp, &C::jnp, &C::jl, &C::jge, &C::jle, &C::jg};
+    (this->*f[cc])(label, type);
+}
+
+void BlockOfCode::set_cc(u8 cc, const Xbyak::Operand& op) {
+    using C = Xbyak::CodeGenerator;
+    using F = void (C::*)(const Xbyak::Operand&);
+    static constexpr std::array<F, 16> f{&C::seto, &C::setno, &C::setb, &C::setae, &C::setz, &C::setnz, &C::setbe, &C::seta,
+                                         &C::sets, &C::setns, &C::setp, &C::setnp, &C::setl, &C::setge, &C::setle, &C::setg};
+    (this->*f[cc])(op);
+}
+
+void BlockOfCode::cmov_cc(u8 cc, const Xbyak::Reg& reg, const Xbyak::Operand& op) {
+    using C = Xbyak::CodeGenerator;
+    using F = void (C::*)(const Xbyak::Reg&, const Xbyak::Operand&);
+    static constexpr std::array<F, 16> f{&C::cmovo, &C::cmovno, &C::cmovb, &C::cmovae, &C::cmovz, &C::cmovnz, &C::cmovbe, &C::cmova,
+                                         &C::cmovs, &C::cmovns, &C::cmovp, &C::cmovnp, &C::cmovl, &C::cmovge, &C::cmovle, &C::cmovg};
+    (this->*f[cc])(reg, op);
 }
 
 Xbyak::Address BlockOfCode::Const(const Xbyak::AddressFrame& frame, u64 lower, u64 upper) {

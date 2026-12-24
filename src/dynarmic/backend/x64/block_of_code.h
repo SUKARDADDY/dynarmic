@@ -35,6 +35,8 @@ struct RunCodeCallbacks {
     bool enable_cycle_counting;
     // x86Sim Perf 14: emitted where RunCode returns to its caller (stores pinned guest registers)
     std::function<void(BlockOfCode&)> exit_hook;
+    // x86Sim: emitted before (true) and after LookupBlock's call: keeps the pinned guest registers in caller-saved ones
+    std::function<void(BlockOfCode&, bool)> lookup_hook;
 };
 
 /// x86Sim: the next BlockOfCode is placed at this address when that range is free (shared AOT image).
@@ -99,6 +101,11 @@ public:
 
     /// Code emitter: Load required flags for conditional cond from rax into host rflags
     void LoadRequiredFlagsForCondFromRax(IR::Cond cond);
+
+    /// x86Sim: jcc / setcc / cmovcc by the condition's number (the low nibble of their opcodes)
+    void j_cc(u8 cc, const Xbyak::Label& label, LabelType type = T_AUTO);
+    void set_cc(u8 cc, const Xbyak::Operand& op);
+    void cmov_cc(u8 cc, const Xbyak::Reg& reg, const Xbyak::Operand& op);
 
     /// Code emitter: Calls the function
     template<typename FunctionPointer>

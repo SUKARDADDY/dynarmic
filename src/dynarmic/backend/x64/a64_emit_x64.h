@@ -19,6 +19,7 @@
 #include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/backend/x64/fastmem_table.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/interface/A64/a64.h"
 #include "dynarmic/interface/A64/config.h"
@@ -40,7 +41,11 @@ inline Xbyak::RegExp FastmemBase(const A64::UserConfig& conf, Xbyak::Reg64 vaddr
 }
 
 
-class RegAlloc;
+struct FoldedAddress {
+    IR::Inst* inst;
+    int scale;
+    s32 disp;
+};
 
 struct A64EmitContext final : public EmitContext {
     A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block);
@@ -58,7 +63,58 @@ struct A64EmitContext final : public EmitContext {
     bool has_host_call = false;
     /// x86Sim RAM 3: unchecked fastmem, but this block's accesses faulted often: emit the inline check here.
     bool checked_memory = false;
+
+    // x86Sim: accesses whose address A64EmitX64::FoldAddresses took apart: [arg 1 + arg 0 * scale + disp] (scale 0: no
+    // index; arg 0, the location descriptor, is not used by such an access otherwise)
+    std::vector<FoldedAddress> folded;
+    bool can_fold = false;
+    size_t next_folded = 0;
+    // x86Sim: per A64SetX / SetW with kStoreLate, in the block's order: the last access whose fault has to see it
+    std::vector<const IR::Inst*> late_stores;
+    size_t next_late_store = 0;
+    // x86Sim: accesses whose fault has to store guest registers: {address, fallback, what to store}
+    struct LateSite {
+        u64 location, fallback;
+        RegAlloc::LateStores stores;
+    };
+    std::vector<LateSite> late_sites;
+    const FoldedAddress* Folded(const IR::Inst* inst) {  // (asked for each access once, in the block's order, as folded is)
+        return next_folded < folded.size() && folded[next_folded].inst == inst ? &folded[next_folded++] : nullptr;
+    }
 };
+
+// x86Sim Perf 14: the host registers of UserConfig::pinned_regs' entries
+inline constexpr std::array<HostLoc, std::tuple_size_v<decltype(A64::UserConfig::pinned_regs)>> kPinnedHosts = {
+    HostLoc::R12, HostLoc::R13, HostLoc::R14, HostLoc::RBP,  // callee-saved
+    // caller-saved: kept over a call by RegAlloc::HostCall, over a block lookup by RunCodeCallbacks::lookup_hook. rax, rbx,
+    // rcx and rdx stay for the instructions that need them; the block terminals and handlers use only those.
+    HostLoc::R8, HostLoc::R9, HostLoc::R10, HostLoc::R11, HostLoc::RDI, HostLoc::RSI,
+};
+inline bool PinnedIsCallerSaved(size_t i) { return i >= 4; }
+/// The guest register of entry i (-1: none, or an earlier entry has it)
+inline int PinnedGuest(const A64::UserConfig& conf, size_t i) {
+    const auto& p = conf.pinned_regs;
+    return std::find(p.begin(), p.begin() + i, p[i]) == p.begin() + i ? p[i] : -1;
+}
+inline std::ptrdiff_t PinnedGuestOffset(int guest) {
+    return guest == 32 ? JSO(cpsr_nzcv) : guest == 31 ? JSO(sp) : JSO(reg) + static_cast<std::ptrdiff_t>(sizeof(u64)) * guest;
+}
+/// Stores the pinned registers to the JitState / loads them from it (only: the caller-saved ones)
+inline void EmitPinned(BlockOfCode& code, const A64::UserConfig& conf, bool store, bool caller_saved_only = false) {
+    for (size_t i = 0; i < kPinnedHosts.size(); i++) {
+        const int g = PinnedGuest(conf, i);
+        if (g < 0 || (caller_saved_only && !PinnedIsCallerSaved(i))) {
+            continue;
+        }
+        const Xbyak::Reg h = HostLocToReg64(kPinnedHosts[i]).changeBit(g == 32 ? 32 : 64);
+        const Xbyak::Address at = code.ptr[code.r15 + PinnedGuestOffset(g)];
+        if (store) {
+            code.mov(at, h);
+        } else {
+            code.mov(h, at);
+        }
+    }
+}
 
 class A64EmitX64 final : public EmitX64 {
 public:
@@ -152,10 +208,20 @@ public:
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
-    void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
-    void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
+    void EmitInlineFastDispatch(IR::LocationDescriptor location, bool in_rax);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
     bool InlineFastDispatch() const;
+    // x86Sim: return prediction (A64JitState::rsb_codeptrs)
+    bool UsesReturnTable(IR::LocationDescriptor location, bool is_single_step) const;
+    void EmitReturn(const Xbyak::Reg64& pc, const Xbyak::Reg64& sp);  // jumps out; sp is clobbered
+    bool pc_in_rax = false;  // the A64SetPC being emitted ends the block: its value goes to rax, a miss stores it
+    int stub_pc = -1;  // host register of the PC an A64StubGuard compared (ZF: it is the linked target)
+    bool lr_is_pc = false;  // the A64PushReturn being emitted, or the next one, pushes the constant just written to X30
+    std::vector<A64JitState*> threads;  // under shared_mutex
+    void AddThread(A64JitState* s);
+    void RemoveThread(A64JitState* s);
+    void ForgetReturns(const tsl::robin_set<IR::LocationDescriptor>& locations);
+    const void* ReturnMiss() const { return terminal_handler_pop_rsb_hint; }
     u32 FastDispatchMask() const { return static_cast<u32>(fast_dispatch_table_mask); }
 
 protected:
@@ -163,8 +229,12 @@ protected:
     A64::Jit* jit_interface;
     BlockRangeInformation<u64> block_ranges;
 
+    // x86Sim: the slot of a location is its PC's low bits (one per instruction), so the probe of a block with FPCR 0 is
+    // an and and a compare with the raw PC. An all-zero entry is empty: PC 0 belongs to entry 0, which never holds an
+    // all-zero key (EmptyFastDispatchKey). A location with FPCR bits goes to another slot than its PC alone, so the
+    // raw PC of a branch to a tagged address never finds it.
     struct FastDispatchEntry {
-        u64 location_descriptor = 0;  // x86Sim: stored inverted (~desc), so all-zero memory is an empty entry
+        u64 location_descriptor = 0;
         const void* code_ptr = nullptr;
     };
     static_assert(sizeof(FastDispatchEntry) == 0x10);
@@ -172,7 +242,9 @@ protected:
     // x86Sim: 256K entries (4 MB); 64K thrashed with 175K-750K-block hot sets (SpringBoard startup: ~35% in GetBlock).
     // x86Sim Speed 7: set per process before the emitter exists (SetFastDispatchEntries): 64K for daemons.
     const size_t fast_dispatch_table_size = NextFastDispatchEntries();
-    const u64 fast_dispatch_table_mask = (fast_dispatch_table_size - 1) << 4;
+    const u64 fast_dispatch_table_mask = (fast_dispatch_table_size - 1) << 2;  // of the PC; the byte offset is 4 times that
+    static u64 FastDispatchHash(u64 location_descriptor) { return location_descriptor ^ (location_descriptor >> 54); }
+    void EmptyFastDispatchEntry(FastDispatchEntry* e);
     static size_t NextFastDispatchEntries();
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
@@ -195,21 +267,33 @@ protected:
         return 0xB848u | (A64::LocationDescriptor{target_desc}.PC() << 16);
     }
     void ClearFastDispatchTable();
-    // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
-    static size_t GuestRegOffset(int guest) {
-        return guest == 32 ? JSO(cpsr_nzcv) : guest == 31 ? JSO(sp) : JSO(reg) + sizeof(u64) * static_cast<size_t>(guest);
-    }
+    // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in kPinnedHosts
     std::optional<Xbyak::Reg64> PinnedHost(int guest) const {
-        static const Xbyak::Reg64 hosts[4] = {Xbyak::util::r12, Xbyak::util::r13, Xbyak::util::r14, Xbyak::util::rbp};
-        for (size_t i = 0; i < 4; i++) {
+        for (size_t i = 0; i < kPinnedHosts.size(); i++) {
             if (conf.pinned_regs[i] == guest) {
-                return hosts[i];
+                return HostLocToReg64(kPinnedHosts[i]);
             }
         }
         return std::nullopt;
     }
-    void EmitPinnedStore();
-    void EmitPinnedLoad();
+    // x86Sim: decides, before the block is emitted, which values are computed in the host register of the pinned guest
+    // register they go to, and which low parts of a register are read in place (IR::Inst's backend flags)
+    void PlanValues(A64EmitContext& ctx);
+    // x86Sim: x9 = x9 op y with neither x9 used otherwise: op [state], y. The operation leaves the block's list (its
+    // operand is emitted here); add and sub of a constant have a form that keeps the host flags. SUBS too, where it is.
+    void PlanStateOps(A64EmitContext& ctx);
+    void EmitStateOp(A64EmitContext& ctx, IR::Inst* op, const Xbyak::Address& addr);
+    // x86Sim: ADD x, y, z, LSL #1-3: the shift goes into the LEA (IR::Inst::GetIndexShift)
+    void PlanIndexShifts(A64EmitContext& ctx);
+    static bool StateOpKeepsFlags(const IR::Inst* op) { return op->GetOpcode() == IR::Opcode::Add64; }
+    void EmitGetPinned(A64EmitContext& ctx, IR::Inst* inst, const Xbyak::Reg64& pinned, bool is_32bit);
+    void EmitSetPinned(A64EmitContext& ctx, IR::Inst* inst, size_t arg, const Xbyak::Reg64& pinned, bool is_32bit);
+    void EmitPinnedStore() { EmitPinned(code, conf, true); }
+    void EmitPinnedLoad() { EmitPinned(code, conf, false); }
+    // For the memory fallbacks: subroutines that store and load them (except A64JitState::pinned_in_state)
+    void GenPinnedAccessors();
+    const void* pinned_store = nullptr;
+    const void* pinned_load = nullptr;
     void LoadGuestX(const Xbyak::Reg64& dst, int guest);
     void StoreGuestX(int guest, const Xbyak::Reg64& src);
     FastDispatchEntry* FastDispatchSlot(u64 location_descriptor) const;
@@ -227,27 +311,21 @@ protected:
     FallbackMap exclusive_write_fallbacks;
     void GenFastmemFallbacks();
 
-    const void* terminal_handler_pop_rsb_hint;
+    const void* terminal_handler_pop_rsb_hint;  // x86Sim: a return without a prediction: dispatches to X30
+    const void* terminal_handler_rsb_stale = nullptr;  // drops this thread's pairs (rcx: the new generation), dispatches
     const void* terminal_handler_fast_dispatch_hint = nullptr;
     // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
     const void* terminal_handler_store_pc_dispatch = nullptr;
     const void* terminal_handler_store_pc_return = nullptr;
     // a shared link site: 10-byte `mov rax, pc` head + jcc (6) / jmp (5)
     static constexpr size_t SharedSiteSize(int kind) { return kind == 2 ? 15 : 16; }
-    // x86Sim Perf 1: the code pointer of an RSB entry whose target is not linked (not translated yet, or a site in
-    // the mapped AOT image, whose sites are only linked at load to blocks of the image). It was ReturnFromRunCode:
-    // the dispatcher's C++ LookupBlock on every such return, even when the RSB predicted it (cold Settings: ~77M
-    // lookups, 99.96% from there; e.g. _xpc_dictionary_insert's two return sites 5.4M each). The fast dispatch
-    // handler recomputes the location from jit_state.pc and probes the table inline (GetBlock fills it), calling
-    // LookupBlock only on a real miss. Like a FastDispatchHint terminal it does not check halt_reason (CheckHalt
-    // terminals do: every svc block).
+    // x86Sim Perf 1: the code pointer pushed for a return whose block is not linked (not translated yet, or a site in the
+    // mapped AOT image, whose sites are only linked at load to blocks of the image): the dispatch to X30, which probes
+    // the table inline and calls LookupBlock only on a real miss. Like a FastDispatchHint terminal it does not check
+    // halt_reason (CheckHalt terminals do: every svc block).
     CodePtr UnlinkedRsbTarget() const {
-        if (conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint) {
-            return static_cast<CodePtr>(terminal_handler_fast_dispatch_hint);
-        }
-        return code.GetReturnFromRunCodeAddress();
+        return static_cast<CodePtr>(terminal_handler_pop_rsb_hint);
     }
-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     void GenTerminalHandlers();
 
     // Microinstruction emitters
@@ -303,12 +381,35 @@ protected:
     std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
-    // x86Sim: folded [base + disp] accesses (EmitContext::folded_adds)
+    // x86Sim: folded [base + index * scale + disp] accesses (A64EmitContext::folded)
     void FoldAddresses(A64EmitContext& ctx);
-    void FoldedFaultAdjust(u64 rip, FakeCall& fc);
-    void GenFoldedFixups();
-    std::vector<std::pair<const IR::Inst*, size_t>> fold_scratch;
-    std::array<u64, 16> folded_fixups{};
+    void SinkPinnedAdds(A64EmitContext& ctx);
+    // x86Sim: sign extensions and moves to a vector register that a load does itself (IR::Inst::LoadAs)
+    void PlanLoads(A64EmitContext& ctx);
+    // x86Sim: writes of guest registers that only a fault can see (IR::Inst::kStoreLate). An access after such a write has a
+    // record behind the block of what its fault has to store: kLateRecord, a count, and a guest and a host register each.
+    // Its patch info points there in place of the instruction after the access.
+    static constexpr u8 kLateRecord = 0x06;  // (no instruction starts with it)
+    void PlanLateStores(A64EmitContext& ctx);
+    bool StoresLate(A64EmitContext& ctx, IR::Inst* inst, Argument& value, int guest);
+    void AddFastmemSite(A64EmitContext& ctx, u64 location, const void* fallback);
+    void EmitLateRecords(A64EmitContext& ctx);
+    // The base of an access: a constant address near a constant that is in a register is folded too
+    static Xbyak::Reg64 UseAddress(A64EmitContext& ctx, Argument& address, bool ordered, FoldedAddress& near_constant, const FoldedAddress*& folded);
+    static Xbyak::RegExp FoldedOffset(A64EmitContext& ctx, RegAlloc::ArgumentInfo& args, const FoldedAddress* folded);
+    // The register a folded access's fallback takes the address in: not the one of its value (-1: that is a vector)
+    static int FoldedAddrReg(int value) { return value == 0 ? 1 : 0; }
+    void FaultAdjust(u64 rip, FakeCall& fc);
+    // The register in which the fallback of an access that has its value in a vector register takes or leaves it: rdx, or
+    // rcx when a store has its address in rdx
+    static int XmmFaultReg(int vaddr, bool folded, bool write) { return write && !folded && vaddr == 2 ? 1 : 2; }
+    void GenFoldedRestore();
+    std::vector<std::pair<IR::Inst*, size_t>> fold_scratch;
+    std::array<u64, 3> folded_restore{};  // rax, rcx, rdx
+    // What is left to do after the fallback of a sign-extending load, per size and register
+    static size_t LoadFinishIndex(size_t from, size_t to, int reg) { return (from == 32 ? 4 : (from == 16 ? 2 : 0) + (to == 64)) * 16 + static_cast<size_t>(reg); }
+    std::array<u64, 5 * 16> load_finish{};
+    std::array<u64, 16> load_finish_xmm{};  // of a load to a vector register: from rdx, which it restores
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
@@ -327,6 +428,12 @@ protected:
     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
 
     // Terminal instruction emitters
+    void EmitStoreHostFlags(bool borrow_implied, bool no_overflow);
+    // EmitContext::nzcv_borrow_implied / nzcv_no_overflow of the NZCV that NzcvStore::AtExit stores
+    bool exit_borrow_implied = false;
+    bool exit_no_overflow = false;
+    IR::NzcvRecipe exit_recipe;
+    void EmitStoreNzcvRecipe(const IR::NzcvRecipe& recipe);
     // x86Sim: a side exit's taken path (EmitA64SideExitIf/IfBit)
     void EmitSideExitLink(A64EmitContext& ctx, IR::LocationDescriptor target);
     bool side_exit_zf_is_bit = false;  // the IsZero emitted right before left ZF = the side exit's bit
@@ -346,6 +453,12 @@ protected:
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
+    void EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) override;
+    void AlignPatch(size_t offset, size_t size);  // the bytes [offset, offset + size) from here on will be patched
+    static void PatchCode(const void* at, const void* bytes, size_t size);
+    static s32 UnlinkedJccRel(const u8* site, const IR::LocationDescriptor& target_desc);
+    void EmitCondBranch(u8 cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step, bool store_nzcv);
+    u64 next_pc = 0;  // the instruction after the block being emitted
 };
 
 }  // namespace Dynarmic::Backend::X64

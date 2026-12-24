@@ -83,6 +83,7 @@ add_library(dynarmic
     ir/location_descriptor.h
     ir/microinstruction.cpp
     ir/microinstruction.h
+    ir/nzcv_recipe.h
     ir/opcodes.cpp
     ir/opcodes.h
     ir/opcodes.inc
@@ -261,7 +262,9 @@ if ("A64" IN_LIST DYNARMIC_FRONTENDS)
         ir/opt/a64_callback_config_pass.cpp
         ir/opt/a64_get_set_elimination_pass.cpp
         ir/opt/a64_merge_interpret_blocks.cpp
+        ir/opt/a64_nzcv_exit_pass.cpp
         ir/opt/a64_stub_link_pass.cpp
+        ir/opt/a64_vector_halves_pass.cpp
     )
 endif()
 

@@ -33,6 +33,7 @@ void A64GetSetElimination(IR::Block& block) {
         IR::Value register_value;
         TrackingType tracking_type;
         bool set_instruction_present = false;
+        bool written = false;  // x86Sim: the value was written to the register here, not read from it
         Iterator last_set_instruction;
     };
     std::array<RegisterInfo, 31> reg_info;
@@ -49,6 +50,7 @@ void A64GetSetElimination(IR::Block& block) {
         info.register_value = value;
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
+        info.written = true;
         info.last_set_instruction = set_inst;
     };
 
@@ -75,7 +77,7 @@ void A64GetSetElimination(IR::Block& block) {
         }
 
         // Only a W *write* says the upper half is zero; a value known from a W read says nothing about it.
-        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.set_instruction_present) {
+        if (info.tracking_type == TrackingType::W && tracking_type == TrackingType::X && info.written) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
             return;
@@ -83,6 +85,13 @@ void A64GetSetElimination(IR::Block& block) {
         if (info.tracking_type == TrackingType::X && tracking_type == TrackingType::W) {
             ir.SetInsertionPointBefore(get_inst);
             get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
+            return;
+        }
+        // x86Sim: the same for the 64-bit view of a vector register and the whole register (SetD clears the upper half)
+        if ((info.tracking_type == TrackingType::Q && tracking_type == TrackingType::D) ||
+            (info.tracking_type == TrackingType::D && tracking_type == TrackingType::Q && info.written)) {
+            ir.SetInsertionPointBefore(get_inst);
+            get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
             return;
         }
 

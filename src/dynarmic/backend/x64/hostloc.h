@@ -106,12 +106,14 @@ using HostLocList = std::initializer_list<HostLoc>;
 // RSP is preserved for function calls
 // R15 contains the JitState pointer
 const HostLocList any_gpr = {
-    HostLoc::RAX,
+    // x86Sim: in order of preference (RegAlloc::SelectARegister): the short encodings first, RCX after the others as the
+    // RSB push wants it, RAX last: the flag code, side exits and divisions ask for it, and a value in it has to move
+    // away each time
     HostLoc::RBX,
-    HostLoc::RCX,
     HostLoc::RDX,
     HostLoc::RSI,
     HostLoc::RDI,
+    HostLoc::RCX,
     HostLoc::RBP,
     HostLoc::R8,
     HostLoc::R9,
@@ -120,6 +122,7 @@ const HostLocList any_gpr = {
     HostLoc::R12,
     HostLoc::R13,
     HostLoc::R14,
+    HostLoc::RAX,
 };
 
 // XMM0 is reserved for use by instructions that implicitly use it as an argument

@@ -15,9 +15,11 @@
 #include <mcl/bit_cast.hpp>
 #include <xbyak/xbyak.h>
 
+#include "dynarmic/backend/x64/a64_jitstate.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/backend/x64/verbose_debugging_output.h"
+#include "dynarmic/ir/basic_block.h"
 
 namespace Dynarmic::Backend::X64 {
 
@@ -274,8 +276,8 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
     return ret;
 }
 
-void RegAlloc::RegisterPseudoOperation(IR::Inst* inst) {
-    ASSERT(IsValueLive(inst) || !inst->HasUses());
+void RegAlloc::RegisterPseudoOperation(IR::Inst* inst, bool no_value) {
+    ASSERT(no_value || IsValueLive(inst) || !inst->HasUses());
 
     for (size_t i = 0; i < inst->NumArgs(); i++) {
         const IR::Value arg = inst->GetArg(i);
@@ -332,6 +334,143 @@ void RegAlloc::UseScratch(Argument& arg, HostLoc host_loc) {
     UseScratchImpl(arg.value, {&host_loc, 1});
 }
 
+std::pair<Xbyak::Xmm, Xbyak::Xmm> RegAlloc::UseXmmForResult(Argument& arg) {
+    if (!arg.IsInXmm() || LocInfo(*ValueLocation(arg.value.GetInst())).IsLastUse()) {
+        const Xbyak::Xmm reg = UseScratchXmm(arg);
+        return {reg, reg};
+    }
+    const Xbyak::Xmm source = UseXmm(arg);
+    return {ScratchXmm(), source};
+}
+
+Xbyak::Reg64 RegAlloc::ResultGpr(const IR::Inst* inst) {
+    if (inst->GetPinHint() != 0xff) {
+        const HostLoc pin = static_cast<HostLoc>(inst->GetPinHint());
+        HostLocInfo& info = LocInfo(pin);
+        if (info.IsEmpty()) {
+            WriteLock(pin);
+            return HostLocToReg64(pin);
+        }
+        if (info.DiesNow()) {
+            info.SetReplaced();
+            LoseLateStores(pin, false);
+            ForgetConstant(pin);
+            return HostLocToReg64(pin);
+        }
+    }
+    // An operand's register when nothing reads it later, rather than moving another value out of the way
+    if (std::none_of(gpr_order.begin(), gpr_order.end(), [this](HostLoc loc) { return std::as_const(*this).LocInfo(loc).IsEmpty(); })) {
+        for (const HostLoc loc : gpr_order) {
+            if (HostLocInfo& info = LocInfo(loc); info.IsLocked() && info.DiesNow()) {
+                info.SetReplaced();
+                LoseLateStores(loc, false);
+                ForgetConstant(loc);
+                return HostLocToReg64(loc);
+            }
+        }
+    }
+    return ScratchGpr();
+}
+
+Xbyak::Reg64 RegAlloc::UseScratchResultGpr(const IR::Inst* inst, Argument& arg) {
+    if (inst->GetPinHint() != 0xff) {
+        const HostLoc pin = static_cast<HostLoc>(inst->GetPinHint());
+        HostLocInfo& info = LocInfo(pin);
+        const bool reuse = CanReuse(inst, arg);
+        const bool here = reuse && ValueLocation(arg.value.GetInst()) == pin;
+        if (here || (!reuse && info.IsEmpty())) {
+            ASSERT(!arg.allocated);
+            arg.allocated = true;
+            if (here) {
+                info.SetLastUse();
+            } else if (arg.IsImmediate()) {
+                LoadImmediate(arg.value, pin);
+            } else {
+                CopyToScratch(GetBitWidth(arg.GetType()), pin, *ValueLocation(arg.value.GetInst()));
+            }
+            WriteLock(pin);
+            return HostLocToReg64(pin);
+        }
+    }
+    return UseScratchGpr(arg);
+}
+
+bool RegAlloc::CanReuse(const IR::Inst* inst, const Argument& arg) const {
+    if (arg.IsImmediate()) {
+        return false;
+    }
+    const HostLoc loc = *ValueLocation(arg.value.GetInst());
+    return HostLocIsGPR(loc) && LocInfo(loc).IsLastUse() && (!IsPinned(loc) || static_cast<std::uint8_t>(loc) == inst->GetPinHint());
+}
+
+std::pair<Argument&, Argument&> RegAlloc::CommutativeOperands(const IR::Inst* inst, ArgumentInfo& args) const {
+    const bool swap = !args[1].IsImmediate() && !CanReuse(inst, args[0]) && CanReuse(inst, args[1]);
+    return {args[swap], args[!swap]};
+}
+
+void RegAlloc::DefinePinned(IR::Inst* inst, const Xbyak::Reg64& pinned) {
+    DefineValueImpl(inst, HostLocRegIdx(pinned.getIdx()));
+}
+
+void RegAlloc::EvictPinned(HostLoc loc) {
+    MoveOutOfTheWay(loc);
+    LoseLateStores(loc, true);
+    ForgetConstant(loc);
+}
+
+void RegAlloc::LeavePinned() {
+    for (const auto& p : pinned_list) {
+        EvictPinned(p.loc);
+    }
+    leave_pinned = true;
+}
+
+void RegAlloc::RestorePinned() {
+    if (borrowed && may_fault) {
+        code.mov(code.dword[code.r15 + JSO(pinned_in_state)], 0);
+    }
+    if (pinned_stored || borrowed) {
+        for (const auto& [loc, offset, caller_saved] : pinned_list) {
+            const u32 bit = u32(1) << static_cast<size_t>(loc);
+            if (borrowed & bit) {
+                EvictPinned(loc);
+            } else if (!pinned_stored || !caller_saved) {
+                continue;
+            }
+            code.mov(HostLocToReg64(loc), code.qword[code.r15 + offset]);
+        }
+    }
+    borrowed = 0;
+    pinned_stored = false;
+    leave_pinned = false;
+}
+
+// x86Sim: an instruction that needs more registers than the pinned ones leave takes one of theirs until it ends: the
+// guest register is in the JitState meanwhile, and pinned_in_state says so if the instruction may fault.
+void RegAlloc::BorrowPinned() {
+    for (const bool with_values : {false, true}) {
+        for (auto it = pinned_list.rbegin(); it != pinned_list.rend(); ++it) {  // (the caller-saved ones first)
+            const u32 bit = u32(1) << static_cast<size_t>(it->loc);
+            if (LocInfo(it->loc).IsLocked() || (borrowed & bit) || static_cast<std::uint8_t>(it->loc) == result_pin ||
+                LocInfo(it->loc).IsEmpty() == with_values) {
+                continue;
+            }
+            EvictPinned(it->loc);
+            code.mov(code.qword[code.r15 + it->state_offset], HostLocToReg64(it->loc));
+            borrowed |= bit;
+            if (may_fault) {
+                code.mov(code.dword[code.r15 + JSO(pinned_in_state)], borrowed);
+            }
+            return;
+        }
+    }
+    ASSERT_FALSE("All candidate registers have already been allocated");
+}
+
+bool RegAlloc::IsIn(const Argument& arg, const Xbyak::Reg64& reg) const {
+    return !arg.IsImmediate() && ValueLocation(arg.value.GetInst()) == HostLocRegIdx(reg.getIdx());
+}
+
 void RegAlloc::DefineValue(IR::Inst* inst, const Xbyak::Reg& reg) {
     ASSERT(reg.getKind() == Xbyak::Operand::XMM || reg.getKind() == Xbyak::Operand::REG);
     const auto hostloc = static_cast<HostLoc>(reg.getIdx() + static_cast<size_t>(reg.getKind() == Xbyak::Operand::XMM ? HostLoc::XMM0 : HostLoc::RAX));
@@ -366,22 +505,83 @@ Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
     return HostLocToXmm(ScratchImpl({&desired_location, 1}));
 }
 
+std::optional<HostLoc> RegAlloc::NearConstant(u64 value) const {
+    std::optional<HostLoc> near;
+    for (u32 m = constant_mask; m; m &= m - 1) {
+        const HostLoc loc = HostLocRegIdx(std::countr_zero(m));
+        const u64 d = value - constants[static_cast<size_t>(loc)];
+        if (d == 0) {
+            return loc;
+        }
+        if (static_cast<s64>(d) == static_cast<s32>(d)) {
+            near = loc;
+        }
+    }
+    return near;
+}
+
+void RegAlloc::LoadConstant(HostLoc loc, u64 value) {
+    const Xbyak::Reg64 reg = HostLocToReg64(loc);
+    if (const auto near = value > 0xFFFF'FFFF ? NearConstant(value) : std::nullopt) {
+        LoseLateStores(loc, true);
+        if (const s32 d = static_cast<s32>(value - constants[static_cast<size_t>(*near)])) {
+            code.lea(reg, code.ptr[HostLocToReg64(*near) + d]);
+        } else if (*near != loc) {
+            code.mov(reg, HostLocToReg64(*near));
+        }
+    } else {
+        LoadImmediate(IR::Value{value}, loc);
+    }
+    SetConstant(loc, value);
+}
+
+Xbyak::Reg64 RegAlloc::ConstantGpr(u64 value) {
+    HostLoc loc;
+    if (IsConstantInGpr(value)) {
+        loc = *NearConstant(value);
+    } else {
+        loc = SelectARegister(gpr_order);
+        MoveOutOfTheWay(loc);
+        LoadConstant(loc, value);
+    }
+    LocInfo(loc).ReadLock();
+    return HostLocToReg64(loc);
+}
+
+std::optional<std::pair<Xbyak::Reg64, s32>> RegAlloc::UseNearImmediate(Argument& arg) {
+    ASSERT(!arg.allocated && arg.IsImmediate());
+    const u64 value = arg.GetImmediateU64();
+    const auto loc = NearConstant(value);
+    if (!loc) {
+        return std::nullopt;
+    }
+    arg.allocated = true;
+    LocInfo(*loc).ReadLock();
+    return std::pair{HostLocToReg64(*loc), static_cast<s32>(value - constants[static_cast<size_t>(*loc)])};
+}
+
 HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
-        return LoadImmediate(use_value, ScratchImpl(desired_locations));
+        if (desired_locations.data() != gpr_order.data()) {
+            return LoadImmediate(use_value, ScratchImpl(desired_locations));
+        }
+        return HostLocRegIdx(ConstantGpr(use_value.GetImmediateAsU64()).getIdx());
     }
 
     const IR::Inst* use_inst = use_value.GetInst();
     const HostLoc current_location = *ValueLocation(use_inst);
     const size_t max_bit_width = LocInfo(current_location).GetMaxBitWidth();
 
-    const bool can_use_current_location = std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end();
+    // x86Sim: any register will do: a pinned one the value lives in too
+    const bool pinned = IsPinned(current_location);
+    const bool can_use_current_location = std::find(desired_locations.begin(), desired_locations.end(), current_location) != desired_locations.end()
+                                       || (pinned && desired_locations.data() == gpr_order.data());
     if (can_use_current_location) {
         LocInfo(current_location).ReadLock();
         return current_location;
     }
 
-    if (LocInfo(current_location).IsLocked()) {
+    if (LocInfo(current_location).IsLocked() || pinned) {
         return UseScratchImpl(use_value, desired_locations);
     }
 
@@ -414,21 +614,21 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> d
         } else {
             LocInfo(current_location).SetLastUse();
         }
-        LocInfo(current_location).WriteLock();
+        WriteLock(current_location);
         return current_location;
     }
 
     const HostLoc destination_location = SelectARegister(desired_locations);
     MoveOutOfTheWay(destination_location);
-    CopyToScratch(bit_width, destination_location, current_location);
-    LocInfo(destination_location).WriteLock();
+    CopyToScratch(bit_width, destination_location, *ValueLocation(use_inst));  // (BorrowPinned may have moved it)
+    WriteLock(destination_location);
     return destination_location;
 }
 
 HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
     const HostLoc location = SelectARegister(desired_locations);
     MoveOutOfTheWay(location);
-    LocInfo(location).WriteLock();
+    WriteLock(location);
     return location;
 }
 
@@ -456,6 +656,21 @@ void RegAlloc::HostCall(IR::Inst* result_def,
         return ret;
     }();
 
+    LeaveState(-1);  // (the callee may change guest registers)
+    for (u32 g = late; g; g &= g - 1) {
+        const size_t i = static_cast<size_t>(std::countr_zero(g));
+        StoreGuest(i, HostLocRegIdx(std::countr_zero(late_stores[i].hosts)));
+    }
+    late = 0;
+    in_host_call = true;  // (SpillRegister: what moves now must survive the call)
+    if (!leave_pinned) {
+        for (const auto& [loc, offset, caller_saved] : pinned_list) {  // before the arguments: some are parameter registers
+            if (caller_saved && !((borrowed >> static_cast<size_t>(loc)) & 1)) {
+                code.mov(code.qword[code.r15 + offset], HostLocToReg64(loc));
+            }
+        }
+        pinned_stored = true;
+    }
     ScratchGpr(ABI_RETURN);
     if (result_def) {
         DefineValueImpl(result_def, ABI_RETURN);
@@ -491,8 +706,12 @@ void RegAlloc::HostCall(IR::Inst* result_def,
     }
 
     for (HostLoc caller_saved : other_caller_save) {
-        ScratchImpl({&caller_saved, 1});
+        if (!IsPinned(caller_saved)) {
+            ScratchImpl({&caller_saved, 1});
+        }
     }
+    in_host_call = false;
+    constant_mask &= pinned;  // (they are loaded again: RestorePinned; LeavePinned forgot theirs)
 }
 
 void RegAlloc::AllocStackSpace(size_t stack_space) {
@@ -530,28 +749,159 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
     }
 }
 
-HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) const {
-    // x86Sim: the candidates on the stack (a vector was allocated on every pick). The same std::partition calls on
-    // the same sequence, so the same register is picked (std::partition is not stable: the order matters).
-    std::array<HostLoc, NonSpillHostLocCount> buf;
-    ASSERT(desired_locations.size() <= buf.size());
-    const auto begin = buf.begin();
-    const auto end = std::copy(desired_locations.begin(), desired_locations.end(), begin);
+// How many instructions until one reads the value (kFarUse: that far or more)
+constexpr size_t kFarUse = 64;
+size_t RegAlloc::NextUse(HostLoc loc) const {
+    const HostLocInfo& info = LocInfo(loc);
+    size_t n = 0;
+    for (auto i = std::next(IR::Block::iterator{const_cast<IR::Inst&>(*current)}); i != block->end() && n < kFarUse; ++i, ++n) {
+        for (size_t arg = 0; arg < i->NumArgs(); arg++) {
+            if (const IR::Value v = i->GetArg(arg); !v.IsImmediate() && info.ContainsValue(v.GetInst())) {
+                return n;
+            }
+        }
+    }
+    return kFarUse;
+}
 
-    // Find all locations that have not been allocated..
-    const auto allocated_locs = std::partition(begin, end, [this](auto loc) {
-        return !this->LocInfo(loc).IsLocked();
-    });
-    ASSERT_MSG(allocated_locs != begin, "All candidate registers have already been allocated");
+std::optional<Xbyak::Reg64> RegAlloc::FindInState(int guest, bool low_word) const {
+    for (const HostLoc loc : gpr_order) {
+        const InState& s = in_state[static_cast<size_t>(loc)];
+        if (s.guest == guest && s.low_word == low_word && !LocInfo(loc).IsLocked()) {
+            return HostLocToReg64(loc);
+        }
+    }
+    return std::nullopt;
+}
 
-    // Selects the best location out of the available locations.
-    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
+void RegAlloc::LeaveState(int guest) {
+    for (InState& s : in_state) {
+        if (s.guest == guest || guest < 0) {
+            s = {};
+        }
+    }
+    for (size_t i = 0; i < SpillCount; i++) {
+        const HostLoc loc = HostLocSpill(i);
+        if (spill_in_state[i].guest < 0 || (guest >= 0 && spill_in_state[i].guest != guest)) {
+            continue;
+        }
+        if (!std::as_const(*this).LocInfo(loc).IsEmpty()) {
+            const auto free = std::find_if(gpr_order.begin(), gpr_order.end(), [this](HostLoc l) { return std::as_const(*this).LocInfo(l).IsEmpty(); });
+            if (guest >= 0 && free != gpr_order.end()) {
+                Move(*free, loc);
+                in_state[static_cast<size_t>(*free)] = {};
+            } else {
+                const Xbyak::Address from = SpillToOpArg(loc);
+                const bool low_word = spill_in_state[i].low_word;
+                spill_in_state[i] = {};
+                code.push(code.qword[from.getRegExp()]);
+                code.pop(code.qword[SpillToOpArg(loc).getRegExp()]);  // (rsp counts after the pop)
+                if (low_word) {
+                    code.mov(code.dword[SpillToOpArg(loc).getRegExp() + 4], 0);
+                }
+            }
+        }
+        spill_in_state[i] = {};
+    }
+}
 
-    std::partition(begin, allocated_locs, [this](auto loc) {
-        return this->LocInfo(loc).IsEmpty();
-    });
+void RegAlloc::StoreGuest(size_t guest, HostLoc from) {
+    code.mov(StateAddress(guest), HostLocToReg64(from));
+}
 
-    return *begin;
+void RegAlloc::StoreLate(const Xbyak::Reg64& reg, int guest, const IR::Inst* last_access) {
+    late_stores[static_cast<size_t>(guest)] = {static_cast<std::uint16_t>(1 << reg.getIdx()), last_access};
+    late |= u32(1) << guest;
+}
+
+RegAlloc::LateStores RegAlloc::TakeLateStores() const {
+    LateStores result = late_at_access;
+    for (u32 g = late; g; g &= g - 1) {
+        const int i = std::countr_zero(g);
+        result.emplace_back(static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(std::countr_zero(late_stores[static_cast<size_t>(i)].hosts)));
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+void RegAlloc::LoseLateStores(HostLoc loc, bool now) {
+    if (!HostLocIsGPR(loc) || (!late && late_at_access.empty())) {
+        return;
+    }
+    const auto host = static_cast<std::uint8_t>(loc);
+    if (now) {
+        for (auto it = late_at_access.begin(); it != late_at_access.end();) {
+            if (it->second == host) {
+                StoreGuest(it->first, loc);
+                it = late_at_access.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (u32 g = late; g; g &= g - 1) {
+        const size_t i = static_cast<size_t>(std::countr_zero(g));
+        LateStore& s = late_stores[i];
+        if (!(s.hosts >> host & 1) || (s.hosts &= static_cast<std::uint16_t>(~(1 << host)))) {
+            continue;
+        }
+        late &= ~(u32(1) << i);
+        if (!now && s.last_access == current) {
+            late_at_access.emplace_back(static_cast<std::uint8_t>(i), host);
+        } else {
+            StoreGuest(i, loc);
+        }
+    }
+}
+
+HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) {
+    // x86Sim: the first free one in the order given (one that does not hold a constant or a guest register first, one
+    // with a guest register that would have to be stored last), else the first that is not in use
+    std::optional<HostLoc> constant, busy;
+    int kept = 3;
+    for (const HostLoc loc : desired_locations) {
+        const HostLocInfo& info = std::as_const(*this).LocInfo(loc);
+        if (info.IsEmpty()) {
+            const int keeps = !HostLocIsGPR(loc) ? 0 : HoldsLateStore(loc) ? 2 : HoldsConstant(loc) || in_state[static_cast<size_t>(loc)].guest >= 0 ? 1 : 0;
+            if (keeps == 0) {
+                return loc;
+            }
+            if (keeps < kept) {
+                constant = loc;
+                kept = keeps;
+            }
+        } else if (!info.IsLocked()) {
+            busy = busy.value_or(loc);
+        }
+    }
+    if (!constant && busy && desired_locations.data() == gpr_order.data()) {
+        // The one that costs least to have again: not an operand of this instruction, then one that is in the JitState
+        // too, then the one read last
+        size_t best = 0;
+        for (const HostLoc loc : desired_locations) {
+            const HostLocInfo& info = std::as_const(*this).LocInfo(loc);
+            if (info.IsLocked()) {
+                continue;
+            }
+            const size_t n = info.IsOperand() ? 1 : 2 + NextUse(loc) + (in_state[static_cast<size_t>(loc)].guest >= 0 ? kFarUse : 0);
+            if (n > best) {
+                best = n;
+                busy = loc;
+            }
+        }
+    }
+    if (!constant && !busy && desired_locations.data() == gpr_order.data()) {  // a borrowed one that is free again, else one more
+        for (int i = 0; i < 2; i++) {
+            for (u32 m = borrowed; m; m &= m - 1) {
+                if (const HostLoc loc = HostLocRegIdx(std::countr_zero(m)); std::as_const(*this).LocInfo(loc).IsEmpty()) {
+                    return loc;
+                }
+            }
+            BorrowPinned();
+        }
+    }
+    ASSERT_MSG(constant || busy, "All candidate registers have already been allocated");
+    return constant ? *constant : *busy;
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const {
@@ -587,7 +937,7 @@ void RegAlloc::DefineValueImpl(IR::Inst* def_inst, const IR::Value& use_inst) {
     if (use_inst.IsImmediate()) {
         const HostLoc location = ScratchImpl(gpr_order);
         DefineValueImpl(def_inst, location);
-        LoadImmediate(use_inst, location);
+        LoadConstant(location, use_inst.GetImmediateAsU64());
         return;
     }
 
@@ -600,6 +950,7 @@ HostLoc RegAlloc::LoadImmediate(IR::Value imm, HostLoc host_loc) {
     ASSERT_MSG(imm.IsImmediate(), "imm is not an immediate");
 
     if (HostLocIsGPR(host_loc)) {
+        LoseLateStores(host_loc, true);
         const Xbyak::Reg64 reg = HostLocToReg64(host_loc);
         const u64 imm_value = imm.GetImmediateAsU64();
         if (imm_value == 0 && !preserve_flags) {
@@ -635,8 +986,20 @@ void RegAlloc::Move(HostLoc to, HostLoc from) {
     if (LocInfo(from).IsEmpty()) {
         return;
     }
+    ForgetConstant(to);
 
-    EmitMove(bit_width, to, from);
+    if (HostLocIsSpill(to)) {
+        InState& s = spill_in_state[SpillIndex(to)];
+        s = HostLocIsGPR(from) ? in_state[static_cast<size_t>(from)] : InState{};
+        if (s.guest < 0) {
+            EmitMove(bit_width, to, from);
+        }
+    } else {
+        EmitMove(bit_width, to, from);
+        if (HostLocIsGPR(to)) {
+            in_state[static_cast<size_t>(to)] = HostLocIsSpill(from) ? spill_in_state[SpillIndex(from)] : HostLocIsGPR(from) ? in_state[static_cast<size_t>(from)] : InState{};
+        }
+    }
 
     LocInfo(to) = std::exchange(LocInfo(from), {});
 }
@@ -663,6 +1026,11 @@ void RegAlloc::Exchange(HostLoc a, HostLoc b) {
     }
 
     EmitExchange(a, b);
+    const InState in_a = in_state[static_cast<size_t>(a)], in_b = in_state[static_cast<size_t>(b)];
+    ForgetConstant(a);
+    ForgetConstant(b);
+    in_state[static_cast<size_t>(a)] = in_b;
+    in_state[static_cast<size_t>(b)] = in_a;
 
     std::swap(LocInfo(a), LocInfo(b));
 }
@@ -679,18 +1047,24 @@ void RegAlloc::SpillRegister(HostLoc loc) {
     ASSERT_MSG(!LocInfo(loc).IsEmpty(), "There is no need to spill unoccupied registers");
     ASSERT_MSG(!LocInfo(loc).IsLocked(), "Registers that have been allocated must not be spilt");
 
-    // x86Sim Perf 5: a GPR value that has to make room goes to a free callee-saved register of the block's order
-    // (never displaced by a HostCall, so it does not bounce) before a stack slot. Upstream always spilled to the
-    // stack: translated code used ~6 of the 14 allocatable GPRs, with a store + reload around every scratch use of a
-    // value that is still needed (3% of the image's instructions address spill slots).
-    if (HostLocIsGPR(loc)) {
-        for (const HostLoc r : gpr_order) {
-            const bool callee_saved = r == HostLoc::RBX || r == HostLoc::RBP || r == HostLoc::R12 || r == HostLoc::R13 || r == HostLoc::R14;
-            if (callee_saved && r != loc && LocInfo(r).IsEmpty()) {
-                Move(r, loc);
-                return;
+    // x86Sim Perf 5: a value that has to make room goes to a free callee-saved register of the block's order (never
+    // displaced by a HostCall, so it does not bounce), else, outside a HostCall, to any free one of its kind, before a
+    // stack slot. Upstream always spilled to the stack: translated code used ~6 of the 14 allocatable GPRs, with a
+    // store + reload around every scratch use of a value that is still needed (3% of the image's instructions address
+    // spill slots).
+    std::optional<HostLoc> to;
+    for (const HostLoc r : HostLocIsGPR(loc) ? gpr_order : xmm_order) {
+        const bool callee_saved = r == HostLoc::RBX || r == HostLoc::RBP || r == HostLoc::R12 || r == HostLoc::R13 || r == HostLoc::R14;
+        if (r != loc && LocInfo(r).IsEmpty() && (callee_saved || (!to && !in_host_call))) {
+            to = r;
+            if (callee_saved) {
+                break;
             }
         }
+    }
+    if (to) {
+        Move(*to, loc);
+        return;
     }
 
     const HostLoc new_loc = FindFreeSpill();
@@ -721,6 +1095,17 @@ const HostLocInfo& RegAlloc::LocInfo(HostLoc loc) const {
 }
 
 void RegAlloc::EmitMove(size_t bit_width, HostLoc to, HostLoc from) {
+    if (HostLocIsSpill(from) && spill_in_state[SpillIndex(from)].low_word) {
+        bit_width = std::min<size_t>(bit_width, 32);
+    }
+    if (HostLocIsGPR(to)) {
+        LoseLateStores(to, true);
+        for (u32 g = HostLocIsGPR(from) && bit_width == 64 ? late : 0; g; g &= g - 1) {
+            if (auto& hosts = late_stores[static_cast<size_t>(std::countr_zero(g))].hosts; hosts >> static_cast<size_t>(from) & 1) {
+                hosts |= static_cast<std::uint16_t>(1 << static_cast<size_t>(to));
+            }
+        }
+    }
     if (HostLocIsXMM(to) && HostLocIsXMM(from)) {
         MAYBE_AVX(movaps, HostLocToXmm(to), HostLocToXmm(from));
     } else if (HostLocIsGPR(to) && HostLocIsGPR(from)) {
@@ -801,6 +1186,8 @@ void RegAlloc::EmitMove(size_t bit_width, HostLoc to, HostLoc from) {
 
 void RegAlloc::EmitExchange(HostLoc a, HostLoc b) {
     if (HostLocIsGPR(a) && HostLocIsGPR(b)) {
+        LoseLateStores(a, true);
+        LoseLateStores(b, true);
         code.xchg(HostLocToReg64(a), HostLocToReg64(b));
     } else if (HostLocIsXMM(a) && HostLocIsXMM(b)) {
         ASSERT_FALSE("Check your code: Exchanging XMM registers is unnecessary");
@@ -816,6 +1203,9 @@ Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
     ASSERT_MSG(i < SpillCount, "Spill index greater than number of available spill locations");
 
     using namespace Xbyak::util;
+    if (const InState& s = spill_in_state[i]; s.guest >= 0) {
+        return xword[r15 + state_offset + static_cast<std::ptrdiff_t>(sizeof(u64)) * s.guest];
+    }
     return xword[rsp + reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0])];
 }
 

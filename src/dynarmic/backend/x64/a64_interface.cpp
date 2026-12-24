@@ -67,16 +67,10 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
         std::make_unique<ArgCallback>(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
         [conf](BlockOfCode& code) {  // x86Sim Perf 14: pinned guest registers back to the JitState
-            for (size_t i = 0; i < 4; i++) {
-                if (const int g = conf.pinned_regs[i]; g >= 0) {
-                    const Xbyak::Reg64 h = i == 0 ? code.r12 : i == 1 ? code.r13 : i == 2 ? code.r14 : code.rbp;
-                    if (g == 32) {
-                        code.mov(code.dword[code.r15 + JSO(cpsr_nzcv)], h.cvt32());
-                    } else {
-                        code.mov(code.qword[code.r15 + (g == 31 ? JSO(sp) : JSO(reg) + 8 * g)], h);
-                    }
-                }
-            }
+            EmitPinned(code, conf, true);
+        },
+        [conf](BlockOfCode& code, bool before) {
+            EmitPinned(code, conf, before, true);
         },
     };
 }
@@ -89,16 +83,7 @@ static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
         if (conf.fastmem_pointer) {
             code.mov(code.r13, *conf.fastmem_pointer);
         }
-        for (size_t i = 0; i < 4; i++) {  // x86Sim Perf 14: pinned guest registers from the JitState
-            if (const int g = conf.pinned_regs[i]; g >= 0) {
-                const Xbyak::Reg64 h = i == 0 ? code.r12 : i == 1 ? code.r13 : i == 2 ? code.r14 : code.rbp;
-                if (g == 32) {
-                    code.mov(h.cvt32(), code.dword[code.r15 + JSO(cpsr_nzcv)]);
-                } else {
-                    code.mov(h, code.qword[code.r15 + (g == 31 ? JSO(sp) : JSO(reg) + 8 * g)]);
-                }
-            }
-        }
+        EmitPinned(code, conf, false);  // x86Sim Perf 14: pinned guest registers from the JitState
     };
 }
 
@@ -256,6 +241,8 @@ public:
             , emitter(shared->emitter)
             , polyfill_options(shared->polyfill_options) {
         ASSERT(conf.page_table_address_space_bits >= 12 && conf.page_table_address_space_bits <= 64);
+        jit_state.ResetRSB(emitter.ReturnMiss());
+        emitter.AddThread(&jit_state);
         jit_state.tpidr_el0_ptr = thread_conf.tpidr_el0;
         jit_state.tpidrro_el0_ptr = thread_conf.tpidrro_el0;
         if (conf.global_monitor) {
@@ -271,7 +258,9 @@ public:
         }
     }
 
-    ~Impl() = default;
+    ~Impl() {
+        emitter.RemoveThread(&jit_state);
+    }
 
     // x86Sim: pretranslation (the AOT builders) always translates: with the cold-code interpreter
     // (interpret_threshold) every block a builder asks for is new, so GetBlock handed out the interpreter stub and
@@ -299,18 +288,19 @@ public:
         if (!nested) {
             PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
         }
-        // Shared IC invalidate unlinks blocks but does not touch per-thread RSB. Drop stale return
-        // predictions whenever we observe a newer invalidate_gen (monotonic, lock-free read).
+        // Drop the return predictions whenever we observe a newer invalidate_gen (monotonic, lock-free read; see
+        // A64JitState::invalidate_gen_ptr).
         if (conf.shared_translations && shared) {
             const u64 gen = shared->invalidate_gen;
             if (gen != rsb_invalidate_gen) {
                 rsb_invalidate_gen = gen;
-                jit_state.ResetRSB();
+                jit_state.ResetRSB(emitter.ReturnMiss());
             }
             jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
             jit_state.rsb_gen = rsb_invalidate_gen;
         }
         jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
+        ReadTpidrro();
 
         is_executing = true;
         ++run_depth;
@@ -318,9 +308,11 @@ public:
         t_running = this;
         sigjmp_buf* const outer_interp = interp_leave;  // a nested run (a guest signal handler) is not the interpreter
         interp_leave = nullptr;
+        const u32 outer_pinned_in_state = std::exchange(jit_state.pinned_in_state, 0);  // nor inside the outer run's access
         SCOPE_EXIT {
             t_running = outer_running;
             interp_leave = outer_interp;
+            jit_state.pinned_in_state = outer_pinned_in_state;
             if (--this->run_depth == 0) {
                 this->is_executing = false;
             }
@@ -329,11 +321,11 @@ public:
         // TODO: Check code alignment
 
         const CodePtr current_code_ptr = [this] {
-            // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
-                jit_state.rsb_ptr = new_rsb_ptr;
-                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+            // A native function returning to its caller: the return prediction (EmitReturn). X30 too: an unlinked pair
+            // dispatches to it.
+            const u64* const pair = &jit_state.rsb_codeptrs[(jit_state.sp & A64JitState::RSBMask) / sizeof(u64)];
+            if (pair[0] == jit_state.pc && jit_state.reg[30] == jit_state.pc && (jit_state.fpcr & A64::LocationDescriptor::fpcr_mask) == 0) {
+                return reinterpret_cast<CodePtr>(pair[1]);
             }
 
             return GetCurrentBlock();
@@ -350,8 +342,15 @@ public:
         return hr;
     }
 
+    void ReadTpidrro() {
+        if (jit_state.tpidrro_el0_ptr) {
+            jit_state.tpidrro_el0 = *jit_state.tpidrro_el0_ptr;
+        }
+    }
+
     HaltReason Step() {
         ASSERT(!is_executing);
+        ReadTpidrro();
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
 
         is_executing = true;
@@ -413,6 +412,7 @@ public:
         fresh.excl_value_ptr = jit_state.excl_value_ptr;
         fresh.excl_lock_ptr = jit_state.excl_lock_ptr;
         fresh.excl_addresses_base = jit_state.excl_addresses_base;
+        fresh.ResetRSB(emitter.ReturnMiss());
         jit_state = fresh;  // own_excl_* live in jit_state itself, so excl_*_ptr stay valid
     }
 
@@ -452,28 +452,31 @@ public:
         return A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC();
     }
 
-    void LoadPinnedFromHost(const u64 host[4]) {
-        for (size_t i = 0; i < 4; i++) {
-            const int g = conf.pinned_regs[i];
+    void LoadPinnedFromHost(const u64 host[16]) {
+        for (size_t i = 0; i < kPinnedHosts.size(); i++) {
+            const u64 h = host[static_cast<size_t>(kPinnedHosts[i])];
+            const int g = (jit_state.pinned_in_state >> static_cast<size_t>(kPinnedHosts[i])) & 1 ? -1 : PinnedGuest(conf, i);
             if (g == 32) {
-                jit_state.cpsr_nzcv = static_cast<u32>(host[i]);
+                jit_state.cpsr_nzcv = static_cast<u32>(h);
             } else if (g == 31) {
-                jit_state.sp = host[i];
+                jit_state.sp = h;
             } else if (g >= 0) {
-                jit_state.reg[g] = host[i];
+                jit_state.reg[g] = h;
             }
         }
     }
 
-    void StorePinnedToHost(u64 host[4]) const {
-        for (size_t i = 0; i < 4; i++) {
-            const int g = conf.pinned_regs[i];
+    void StorePinnedToHost(u64 host[16]) {
+        jit_state.pinned_in_state = 0;  // the block is left, with every pinned register in place
+        for (size_t i = 0; i < kPinnedHosts.size(); i++) {
+            u64& h = host[static_cast<size_t>(kPinnedHosts[i])];
+            const int g = PinnedGuest(conf, i);
             if (g == 32) {
-                host[i] = (host[i] & ~u64(0xFFFFFFFF)) | jit_state.cpsr_nzcv;
+                h = (h & ~u64(0xFFFFFFFF)) | jit_state.cpsr_nzcv;
             } else if (g == 31) {
-                host[i] = jit_state.sp;
+                h = jit_state.sp;
             } else if (g >= 0) {
-                host[i] = jit_state.reg[g];
+                h = jit_state.reg[g];
             }
         }
     }
@@ -495,6 +498,7 @@ public:
     void SetRegister(size_t index, u64 value) {
         if (index == 31)
             return SetSP(value);
+        jit_state.EvaluateNzcv();
         jit_state.reg.at(index) = value;
     }
 
@@ -503,6 +507,7 @@ public:
     }
 
     void SetRegisters(const std::array<u64, 31>& value) {
+        jit_state.EvaluateNzcv();
         jit_state.reg = value;
     }
 
@@ -662,6 +667,13 @@ public:
     }
     [[noreturn]] void LeaveInterpreter() {
         siglongjmp(*interp_leave, 1);
+    }
+    // x86Sim: at a dispatcher lookup (an ISB ends its block there): see A64JitState::invalidate_gen_ptr
+    void DropStaleReturns() {
+        if (conf.shared_translations && jit_state.rsb_gen != shared->invalidate_gen) {
+            jit_state.rsb_gen = rsb_invalidate_gen = shared->invalidate_gen;
+            jit_state.ResetRSB(emitter.ReturnMiss());
+        }
     }
     CodePtr GetCurrentBlock() {
         return GetBlock(GetCurrentLocation());
@@ -836,6 +848,7 @@ private:
             if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
                 Optimization::A64GetSetElimination(ir_block);
                 Optimization::DeadCodeElimination(ir_block);
+                Optimization::A64VectorHalvesPass(ir_block);
             }
             if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
                 Optimization::ConstantPropagation(ir_block);
@@ -844,10 +857,12 @@ private:
             if (conf.HasOptimization(OptimizationFlag::MiscIROpt)) {
                 Optimization::A64MergeInterpretBlocksPass(ir_block, conf.callbacks);
             }
-            if (conf.link_import_stubs && conf.HasOptimization(OptimizationFlag::ConstProp)) {
+            // (its guard's flags must reach the terminal: nothing may be emitted in between)
+            if (conf.link_import_stubs && conf.HasOptimization(OptimizationFlag::ConstProp) && !conf.enable_cycle_counting && !conf.very_verbose_debugging_output) {
                 Optimization::A64StubLinkPass(ir_block, conf.callbacks);
             }
             Optimization::IdentityRemovalPass(ir_block);
+            Optimization::A64NzcvExitPass(ir_block, conf.callbacks, conf.inline_objc_msgsend);
 #ifndef NDEBUG
             // x86Sim: a debug check (types, use counts; a std::map per block): ~3% of translating in release
             Optimization::VerificationPass(ir_block);
@@ -929,7 +944,7 @@ private:
                 return;
             }
 
-            jit_state.ResetRSB();
+            jit_state.ResetRSB(emitter.ReturnMiss());
             if (invalidate_entire_cache) {
                 block_of_code.ClearCache();
                 emitter.ClearCache();
@@ -1055,6 +1070,7 @@ CodePtr Jit::SharedCode::LookupBlockThunk(void*) {
         RecordThunkPc(Jit::Impl::t_running->CurrentPC());
         RecordThunkPc(reinterpret_cast<u64>(__builtin_return_address(0)), g_thunk_ra);
     }
+    Jit::Impl::t_running->DropStaleReturns();
     return Jit::Impl::t_running->GetCurrentBlock();
 }
 
@@ -1172,11 +1188,11 @@ std::optional<std::uint64_t> Jit::GuestBlockAtHostAddress(std::uint64_t rip) {
     return impl->GuestBlockAtHostAddress(rip);
 }
 
-void Jit::LoadPinnedFromHost(const std::uint64_t host[4]) {
+void Jit::LoadPinnedFromHost(const std::uint64_t host[16]) {
     impl->LoadPinnedFromHost(host);
 }
 
-void Jit::StorePinnedToHost(std::uint64_t host[4]) const {
+void Jit::StorePinnedToHost(std::uint64_t host[16]) {
     impl->StorePinnedToHost(host);
 }
 

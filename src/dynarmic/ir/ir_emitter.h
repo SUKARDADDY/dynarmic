@@ -143,6 +143,8 @@ public:
     U16 ByteReverseHalf(const U16& a);
     U64 ByteReverseDual(const U64& a);
     U32U64 CountLeadingZeros(const U32U64& a);
+    U32U64 CountTrailingZeros(const U32U64& a);  // x86Sim; so is ReverseBits (x64 backend only)
+    U32U64 ReverseBits(const U32U64& a);
     U32U64 ExtractRegister(const U32U64& a, const U32U64& b, const U8& lsb);
     U32U64 ReplicateBit(const U32U64& a, u8 bit);
     U32U64 MaxSigned(const U32U64& a, const U32U64& b);

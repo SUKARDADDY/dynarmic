@@ -195,16 +195,43 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
             FakeCall fc = iter->cb(CTX_RIP);
 
 #    if defined(__linux__)
-            if (fc.adjust_reg >= 0 && fc.adjust_reg < 16 && fc.adjust_reg != 4 && fc.fixup_rip) {
-                // Xbyak / x86 register numbers -> ucontext gregs
-                static constexpr int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
-                                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
-                mctx.gregs[kGreg[fc.adjust_reg]] += fc.adjust_by;
+            // Xbyak / x86 register numbers -> ucontext gregs
+            static constexpr int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                              REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+            const auto push = [&mctx](u64 value) {
                 CTX_RSP -= sizeof(u64);
-                *mcl::bit_cast<s64*>(CTX_RSP) = fc.adjust_by;
-                CTX_RSP -= sizeof(u64);
-                *mcl::bit_cast<u64*>(CTX_RSP) = fc.ret_rip;
-                fc.ret_rip = fc.fixup_rip;
+                *mcl::bit_cast<u64*>(CTX_RSP) = value;
+            };
+            for (size_t i = 0; i < fc.state_store_count; i++) {
+                const u64 at = static_cast<u64>(mctx.gregs[REG_R15] + fc.state_reg0) + fc.state_stores[2 * i] * sizeof(u64);
+                *mcl::bit_cast<u64*>(at) = static_cast<u64>(mctx.gregs[kGreg[fc.state_stores[2 * i + 1]]]);
+            }
+            const bool folded = fc.addr_reg >= 0 && fc.base >= 0 && fc.restore_rip;
+            u64 addr = 0;
+            if (folded) {
+                addr = static_cast<u64>(mctx.gregs[kGreg[fc.base]]) + static_cast<u64>(fc.disp);
+                if (fc.index >= 0) {
+                    addr += static_cast<u64>(mctx.gregs[kGreg[fc.index]]) * static_cast<u64>(fc.scale);
+                }
+            }
+            if (fc.finish_rip) {
+                if (fc.saved_reg >= 0) {
+                    push(fc.ret_rip);
+                    push(static_cast<u64>(mctx.gregs[kGreg[fc.saved_reg]]));
+                } else {
+                    push(0);  // (rsp stays aligned; finish_rip drops it)
+                    push(fc.ret_rip);
+                }
+                if (fc.saved_from_xmm >= 0) {
+                    std::memcpy(&mctx.gregs[kGreg[fc.saved_reg]], &mctx.fpregs->_xmm[fc.saved_from_xmm], sizeof(u64));
+                }
+                fc.ret_rip = fc.finish_rip;
+            }
+            if (folded) {
+                push(fc.ret_rip);
+                push(static_cast<u64>(mctx.gregs[kGreg[fc.addr_reg]]));
+                mctx.gregs[kGreg[fc.addr_reg]] = static_cast<greg_t>(addr);
+                fc.ret_rip = fc.restore_rip;
             }
 #    endif
 

@@ -50,6 +50,13 @@ void IREmitter::SetNZCV(const IR::NZCV& nzcv) {
     Inst(Opcode::A64SetNZCV, nzcv);
 }
 
+void IREmitter::SetNZCVIf(IR::Cond cond, const IR::NZCV& then_, u32 else_) {
+    if (cond == IR::Cond::AL || cond == IR::Cond::NV) {
+        return SetNZCV(then_);
+    }
+    Inst(Opcode::A64SetNZCVIf, IR::Value{cond}, then_, Imm32(else_));
+}
+
 void IREmitter::CallSupervisor(u32 imm) {
     Inst(Opcode::A64CallSupervisor, Imm32(imm));
 }
@@ -282,6 +289,21 @@ void IREmitter::SetFPSR(const IR::U32& value) {
 
 void IREmitter::SetPC(const IR::U64& value) {
     Inst(Opcode::A64SetPC, value);
+}
+
+void IREmitter::PushReturn() {
+    const IR::U64 sp = GetSP();  // first: the backend stores X30 with the push when the two are adjacent
+    SetX(Reg::R30, Imm64(PC() + 4));
+    Inst(Opcode::A64PushReturn, Imm64(IR::LocationDescriptor{current_location->AdvancePC(4)}.Value()), sp);
+}
+
+void IREmitter::StubGuard(const IR::U64& pc, u64 expected) {
+    Inst(Opcode::A64StubGuard, pc, Imm64(expected));
+}
+
+void IREmitter::PopReturn() {
+    const IR::U64 lr = GetX(Reg::R30);
+    Inst(Opcode::A64PopReturn, lr, GetSP());
 }
 
 IR::U64 IREmitter::ImmCurrentLocationDescriptor() {

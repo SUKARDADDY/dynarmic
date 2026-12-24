@@ -43,6 +43,8 @@ public:
     IR::U32 GetNZCVRaw();
     void SetNZCVRaw(IR::U32 value);
     void SetNZCV(const IR::NZCV& nzcv);
+    // x86Sim: CCMP, CCMN, FCCMP: NZCV = cond holds ? then_ : the packed flags else_ (bits 31-28)
+    void SetNZCVIf(IR::Cond cond, const IR::NZCV& then_, u32 else_);
 
     void CallSupervisor(u32 imm);
     void ExceptionRaised(Exception exception);
@@ -102,6 +104,13 @@ public:
     void SetFPCR(const IR::U32& value);
     void SetFPSR(const IR::U32& value);
     void SetPC(const IR::U64& value);
+    /// x86Sim: a call: X30 = the next PC, and its return is predicted (A64JitState::rsb_codeptrs)
+    void PushReturn();
+    /// x86Sim: an import stub's last instruction before CheckBit{LinkBlock{expected}, ...}: the link if pc == expected,
+    /// else a branch to pc (it stands for the SetPC)
+    void StubGuard(const IR::U64& pc, u64 expected);
+    /// x86Sim: a return to X30, right before a PopRSBHint terminal
+    void PopReturn();
 
 private:
     IR::U64 ImmCurrentLocationDescriptor();
