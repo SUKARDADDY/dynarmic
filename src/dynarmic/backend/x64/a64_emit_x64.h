@@ -8,10 +8,12 @@
 #include <atomic>
 
 #include <array>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include <boost/container/flat_map.hpp>
 
@@ -152,6 +154,7 @@ public:
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
+    void EmitInlineFastDispatchProbe(IR::LocationDescriptor location, bool pc_in_rax, Xbyak::Label& miss);
     void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
@@ -186,14 +189,6 @@ protected:
         void fill(const FastDispatchEntry& v) { std::fill(begin(), end(), v); }
         FastDispatchEntry* table;
     } fast_dispatch_table{code};
-    // x86Sim shared translations: original first 8 bytes of each unlinked jg/jz/jmp patch site
-    void EmitSharedPatchSite(int kind, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    void WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    // The first 8 bytes of an unlinked site: `mov rax, imm64` (48 B8) and the low 6 bytes of the target PC
-    // (x86Sim Speed 6: computed instead of kept in a site -> head map, 48 MB for SpringBoard).
-    static u64 UnlinkedHead(const IR::LocationDescriptor& target_desc) {
-        return 0xB848u | (A64::LocationDescriptor{target_desc}.PC() << 16);
-    }
     void ClearFastDispatchTable();
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
     static size_t GuestRegOffset(int guest) {
@@ -228,30 +223,37 @@ protected:
     void GenFastmemFallbacks();
 
     const void* terminal_handler_pop_rsb_hint;
+    const void* terminal_handler_call_stack_miss = nullptr;
+    const void* terminal_handler_call_check = nullptr;
+    std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
     const void* terminal_handler_fast_dispatch_hint = nullptr;
-    // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
+    // x86Sim Load 1: unlinked links go here with the guest PC in rax (EmitRel32Link)
     const void* terminal_handler_store_pc_dispatch = nullptr;
-    const void* terminal_handler_store_pc_return = nullptr;
-    // a shared link site: 10-byte `mov rax, pc` head + jcc (6) / jmp (5)
-    static constexpr size_t SharedSiteSize(int kind) { return kind == 2 ? 15 : 16; }
-    // x86Sim Perf 1: the code pointer of an RSB entry whose target is not linked (not translated yet, or a site in
-    // the mapped AOT image, whose sites are only linked at load to blocks of the image). It was ReturnFromRunCode:
-    // the dispatcher's C++ LookupBlock on every such return, even when the RSB predicted it (cold Settings: ~77M
-    // lookups, 99.96% from there; e.g. _xpc_dictionary_insert's two return sites 5.4M each). The fast dispatch
-    // handler recomputes the location from jit_state.pc and probes the table inline (GetBlock fills it), calling
-    // LookupBlock only on a real miss. Like a FastDispatchHint terminal it does not check halt_reason (CheckHalt
-    // terminals do: every svc block).
-    CodePtr UnlinkedRsbTarget() const {
-        if (conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint) {
-            return static_cast<CodePtr>(terminal_handler_fast_dispatch_hint);
-        }
-        return code.GetReturnFromRunCodeAddress();
-    }
     FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
     void GenTerminalHandlers();
+    // where a block whose next PC is stored goes on
+    const void* DispatchAddress() const { return terminal_handler_fast_dispatch_hint ? terminal_handler_fast_dispatch_hint : code.GetReturnFromRunCodeAddress(); }
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
+    // x86Sim: the return location of the call the block being emitted ends in (its PushRSB)
+    std::optional<IR::LocationDescriptor> pending_call;
+    // code of the terminal that rarely runs: the unlinked halves of its links (first, see ColdCode), and the rest
+    std::vector<std::function<void()>> terminal_links, terminal_cold;
+    static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
+    void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
+    void EmitCallReturnSite(IR::LocationDescriptor next);
+    static constexpr int kJmp = -1, kCall = -2;
+    void EmitRel32Link(int op, IR::LocationDescriptor target);  // op: kJmp, kCall or the condition code of a jcc
+    void EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step);
+    // the guest PC the terminal goes to is in rax and not stored: the block's last instruction was its SetPC
+    bool pc_in_rax = false;
+
+    // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
+    void FindUnreadFlags(A64EmitContext& ctx);
+    bool FlagsUnreadAfter(const IR::Terminal& terminal, bool is_call, bool frame_restored);
+    bool FlagsUnreadAt(u64 pc, int budget, int depth);
+    std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
 #define OPCODE(...)
 #define A32OPC(...)
 #define A64OPC(name, type, ...) void EmitA64##name(A64EmitContext& ctx, IR::Inst* inst);

@@ -816,6 +816,9 @@ Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
     ASSERT_MSG(i < SpillCount, "Spill index greater than number of available spill locations");
 
     using namespace Xbyak::util;
+    if (code.HostCallStack()) {
+        return xword[r15 + code.GetJitStateInfo().offsetof_spill + i * sizeof(StackLayout::spill[0])];
+    }
     return xword[rsp + reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0])];
 }
 

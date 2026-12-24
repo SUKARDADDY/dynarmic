@@ -410,8 +410,27 @@ void BlockOfCode::DisableWriting() {
 #endif
 }
 
+void BlockOfCode::BeginCold(size_t bytes) {
+    constexpr size_t kColdPage = 4096;
+    hot_cur = getCurr<const u8*>();
+    // (a page in the other region, after a switch to the overflow region or back, may be out of reach)
+    if (!cold_cur || cold_cur + bytes > cold_end || !InRel32Reach(hot_cur, cold_cur)) {
+        cold_cur = hot_cur;
+        cold_end = cold_cur + std::max(kColdPage, bytes);
+        hot_cur = cold_end;
+    }
+    SetCodePtr(cold_cur);
+}
+
+void BlockOfCode::EndCold() {
+    cold_cur = getCurr<const u8*>();
+    ASSERT(cold_cur <= cold_end);
+    SetCodePtr(hot_cur);
+}
+
 void BlockOfCode::ClearCache() {
     ASSERT(prelude_complete);
+    ResetCold();
     SetCodePtr(code_begin);
 }
 
@@ -486,6 +505,15 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (cb.host_call_stack) {
+        push(qword[r15 + jsi.offsetof_call_stack_base]);
+        push(0);
+        push(-1);  // no guest PC
+        push(0);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rsp);
+        lea(rax, ptr[rsp - static_cast<u32>(kCallStackBytes)]);
+        xchg(qword[r15 + jsi.offsetof_call_stack_limit], rax);  // before the look at halt_reason: see HaltExecution
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -509,6 +537,15 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     rcp(*this);
+    if (cb.host_call_stack) {
+        push(qword[r15 + jsi.offsetof_call_stack_base]);
+        push(0);
+        push(-1);  // no guest PC
+        push(0);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rsp);
+        lea(rax, ptr[rsp - static_cast<u32>(kCallStackBytes)]);
+        xchg(qword[r15 + jsi.offsetof_call_stack_limit], rax);  // before the look at halt_reason: see HaltExecution
+    }
 
     cmp(dword[r15 + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
@@ -565,6 +602,13 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
         });
     }
 
+    if (cb.host_call_stack) {
+        mov(rax, qword[rsp + 24]);
+        mov(qword[r15 + jsi.offsetof_call_stack_base], rax);
+        sub(rax, static_cast<u32>(kCallStackBytes));
+        mov(qword[r15 + jsi.offsetof_call_stack_limit], rax);
+        add(rsp, static_cast<u32>(kCallStackHeader));
+    }
     xor_(eax, eax);
     lock();
     xchg(dword[r15 + jsi.offsetof_halt_reason], eax);
@@ -576,13 +620,16 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 }
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
-    stmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    stmxcsr(dword[rsp + (cb.host_call_stack ? kCallStackHeader : 0) + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
     ldmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::SwitchMxcsrOnExit() {
+    if (cb.host_call_stack) {
+        ResetCallStack();
+    }
     stmxcsr(dword[r15 + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
+    ldmxcsr(dword[rsp + (cb.host_call_stack ? kCallStackHeader : 0) + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
 }
 
 void BlockOfCode::EnterStandardASIMD() {

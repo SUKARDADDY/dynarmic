@@ -10,6 +10,7 @@
  *     --interp N     interpret a block its first N runs (UserConfig::interpret_threshold; default 0: JIT only)
  *     --pin LIST     pinned guest registers (default 32,0,8 as libarm64jit; "none": no pinning)
  *     --disasm       print the host code of each case's blocks
+ *     --shared       shared translations (as libarm64jit; default: a thread's own)
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -30,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -301,6 +303,7 @@ int Run(const char* path, int argc, char** argv) {
     bool dump = false;
     bool disasm = false;
     bool checked = false;
+    bool shared = false;
     std::array<s8, 4> pin{32, 0, 8, -1};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -310,6 +313,8 @@ int Run(const char* path, int argc, char** argv) {
             only = std::strtol(argv[++i], nullptr, 0);
         } else if (a == "--from") {
             from = std::strtoul(argv[++i], nullptr, 0);
+        } else if (a == "--shared") {
+            shared = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -372,7 +377,11 @@ int Run(const char* path, int argc, char** argv) {
     conf.interpret_threshold = interp;
     conf.pinned_regs = pin;
     conf.code_cache_size = 64 << 20;
-    A64::Jit jit{conf};
+    conf.shared_translations = shared;
+    conf.flags_undefined_across_calls = false;  // a case is no program: every final flag counts
+    const auto shared_code = shared ? A64::Jit::MakeSharedCode(conf) : nullptr;
+    auto jit_ptr = shared ? std::make_unique<A64::Jit>(conf, shared_code) : std::make_unique<A64::Jit>(conf);
+    A64::Jit& jit = *jit_ptr;
     env.jit = &jit;
 
     std::atomic<u64> running{~u64(0)};
@@ -601,7 +610,7 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
     conf.enable_cycle_counting = false;
     conf.wall_clock_cntpct = true;
     conf.link_import_stubs = true;
-    conf.pinned_regs = {32, 0, 8, -1};
+    conf.pinned_regs = {31, 0, 8, 19};
     conf.code_cache_size = kCodeMb << 20;
     A64::Jit::SetCodeCacheAddress(kCodeBase);
     A64::Jit::SetHostCallStubs(stubs, 1u << 20);
@@ -682,6 +691,11 @@ int Bench(const char* path, u64 off, u64 len, size_t max_blocks) {
     const u64 code_end = A64::Jit::ChunkCodeEnd(*shared);
     u64 h = 0xcbf29ce484222325ull;
     const u64* w = reinterpret_cast<const u64*>(kCodeBase);
+    if (const char* d = std::getenv("DUMP")) {  // the code, for a disassembler
+        FILE* o = std::fopen(d, "wb");
+        std::fwrite(w, 1, code_end, o);
+        std::fclose(o);
+    }
     for (u64 i = 0; i < code_end / 8; i++) {
         h = Mix(h, w[i]);
     }
