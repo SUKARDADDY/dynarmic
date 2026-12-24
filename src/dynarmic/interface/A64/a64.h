@@ -109,8 +109,10 @@ public:
     void Pretranslate(std::uint64_t location_descriptor);
 
     /// x86Sim Speed 18 (chunked AOT image). Translate a block and append its direct successors (link targets, call
-    /// return addresses); false if it was already translated.
-    bool PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors);
+    /// return addresses); false if it was already translated. following: the block asked for next (0: not known; kNextPc: the one
+    /// at the next instruction, if this one goes there), which will lie right behind this one: a way out that goes there costs no jump.
+    static constexpr std::uint64_t kNextPc = ~std::uint64_t(0);
+    bool PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors, std::uint64_t following = 0);
     /// Drop every registered block and emit from this offset (from the code begin) on.
     static void BeginChunk(SharedCode& shared, std::uint64_t code_off);
     /// Current emit offset from the code begin; total slab capacity.

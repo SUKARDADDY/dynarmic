@@ -18,6 +18,7 @@
 #include "dynarmic/common/vma_name.h"
 #include <new>
 
+#include <mcl/assert.hpp>
 #include <mcl/bitsizeof.hpp>
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
@@ -213,7 +214,8 @@ public:
     virtual void ClearCache();
 
     /// Invalidates a selection of basic blocks.
-    void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& locations);
+    /// x86Sim: returns them with the blocks that run on into one of them (PatchInformation::FALL), which go too
+    tsl::robin_set<IR::LocationDescriptor> InvalidateBasicBlocks(tsl::robin_set<IR::LocationDescriptor> locations);
 
 protected:
     // Microinstruction emitters
@@ -276,7 +278,10 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, JCC = 4, CALL = 5 };
+        // CALL: a guest call's `call rel32` (A64EmitX64::EmitCallLink).
+        // FALL: no jump: the target's code is right behind the block. Nothing to patch: when the target goes, so does the
+        // block (InvalidateBasicBlocks). Only in the static image (Fall)
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, JCC = 4, CALL = 5, FALL = 6 };
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -292,25 +297,38 @@ protected:
             decltype(sites){}.swap(sites);
             decltype(next){}.swap(next);
         }
-        void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site) {
+        // stub: how many 16-byte units the site's way out lies before it (0: behind it, in the block; A64EmitX64::EmitLink)
+        void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site, u32 stub = 0) {
             u32& head = heads[target.Value()];
-            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
+            ASSERT(stub <= kMaxStub && reinterpret_cast<u64>(site) <= kSiteMask);
+            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(stub) << 47) | (static_cast<u64>(kind) << 61));
             next.push_back(head);
             head = static_cast<u32>(sites.size());
+        }
+        u32 Added() const { return static_cast<u32>(sites.size()); }
+        /// The site that was the n-th to be added (Added() then) needs no patching any more
+        void Fall(u32 n) {
+            sites[n - 1] |= u64(7) << 61;
         }
         bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
         template<typename F>
         void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
             const auto it = heads.find(target.Value());
             for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
-                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)));
+                if (Falls(sites[i - 1])) {
+                    continue;
+                }
+                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & kSiteMask), Stub(sites[i - 1]));
             }
         }
         template<typename F>
         void ForEach(F&& f) const {
             for (const auto& [target, head] : heads) {
                 for (u32 i = head; i; i = next[i - 1]) {
-                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)));
+                    if (Falls(sites[i - 1])) {
+                        continue;
+                    }
+                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & kSiteMask), Stub(sites[i - 1]));
                 }
             }
         }
@@ -321,15 +339,19 @@ protected:
         }
         size_t size() const { return heads.size(); }
         size_t MemoryBytes() const { return heads.bucket_count() * 24 + sites.capacity() * 8 + next.capacity() * 4; }
+        static constexpr u32 kMaxStub = (1u << 14) - 1;
 
     private:
+        static bool Falls(u64 site) { return (site >> 61) == 7; }
+        static constexpr u64 kSiteMask = (u64(1) << 47) - 1;
+        static u32 Stub(u64 site) { return static_cast<u32>(site >> 47) & kMaxStub; }
         tsl::robin_map<u64, u32, PcHash, std::equal_to<u64>, MetaAlloc<std::pair<u64, u32>, kMetaLinks>> heads;
         std::vector<u64, MetaAlloc<u64, kMetaLinks>> sites;
         std::vector<u32, MetaAlloc<u32, kMetaLinks>> next;
     };
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    // x86Sim: shared translations. Patch sites are aligned so a link/unlink is one atomic 8-byte store (other threads
-    // may be executing the site); `patching` tells EmitPatch* whether it rewrites an existing site.
+    // x86Sim: shared translations. Patch sites are aligned so a link/unlink is one atomic store (other threads may be
+    // executing the site); `patching` tells EmitPatch* whether it rewrites an existing site.
     bool atomic_patch_sites = false;
     bool patching = false;
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
@@ -337,8 +359,8 @@ protected:
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
-    virtual void EmitPatchJcc(const IR::LocationDescriptor&, CodePtr) {}  // x86Sim: A64 only (A64EmitX64::EmitCondBranch)
-    virtual void EmitPatchCall(CodePtr) {}  // x86Sim: A64 only (A64EmitX64::EmitCallLink)
+    // x86Sim: a jump or call site of shared translations (A64EmitX64::EmitLink)
+    virtual void PatchLink(PatchInformation::Kind, CodePtr /*site*/, u32 /*stub*/, const IR::LocationDescriptor&, CodePtr /*target_code_ptr*/) {}
 
     // State
     BlockOfCode& code;
@@ -398,7 +420,12 @@ protected:
         struct Link {
             u64 target;
             u32 site_off;
-            u32 kind;  // PatchInformation::Kind (JG/JZ/JMP)
+            u32 kind;  // PatchInformation::Kind, and the site's stub << 8 (PatchTable::Add)
+            // FALL: site_off and the bits above the kind are the PC of the block that runs on into target
+            static Link Fall(u64 target, u64 from) {
+                return {target, static_cast<u32>(from), PatchInformation::FALL | static_cast<u32>(Pc(from) >> 32) << 8};
+            }
+            u64 From() const { return (target & ~Pc(~u64(0))) | u64(kind >> 8) << 32 | site_off; }
         };
         bool active = false;
         u8* code_begin = nullptr;
@@ -476,9 +503,10 @@ protected:
         std::pair<const Link*, const Link*> Sites(u64 target) const;
         void Reset();
     } static_image;
+    std::vector<StaticImage::Link> falls;  // (FALL) of blocks that are not in the static image: a builder's
     // static sites of target_desc, relinked to target_code_ptr (nullptr: unlinked)
     void PatchStaticSites(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
+    void PatchSite(PatchInformation::Kind kind, CodePtr location, u32 stub, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
 };
 
 }  // namespace Dynarmic::Backend::X64

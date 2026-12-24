@@ -148,6 +148,8 @@ public:
     /// x86Sim Speed 18 (chunked AOT image): when set, Emit appends the block's direct successors (link targets, call
     /// return addresses) here, so a static builder can follow them.
     std::vector<u64>* aot_successors = nullptr;
+    /// x86Sim: the block that will be emitted right behind the one being emitted (its descriptor; 0: not known)
+    u64 following = 0;
     /// Save only the code from code_off on (one chunk's slot) as an "A64CK01" chunk file; offsets stay slab-absolute.
     size_t SaveChunk(const std::string& path, const u8 cache_uuid[16], u64 build_id, u64 cache_lo, u64 cache_hi, u64 code_off);
     /// Start a chunk: drop every registered block and emit from code_off on.
@@ -221,12 +223,13 @@ public:
     // of its SP, and what a return pushes for its `ret`. Only the pairs decide where a return goes: one that does not match
     // its call (longjmp, a stack switch) just is not predicted. Whatever leaves by another way than these keeps the return
     // stack in step where it is cheap: a call that misses calls its handler, a return that misses returns to it.
+    // A block that runs on into the next one, or a jump that became a nop, has the kCallEntry as the last byte of an
+    // instruction that does nothing (Emit, PatchLink).
     static constexpr u8 kCallEntry = 0x59;  // pop rcx
     void EmitCallEntry(size_t align);  // aligns, and puts the kCallEntry in front
     void EmitCallLink(const IR::LocationDescriptor& target, bool check_halt);
     void EmitReturnSite();
     bool in_call = false;  // the terminal being emitted is a guest call's (after an A64PushReturn)
-    bool rcx_is_return_site = false;
     IR::LocationDescriptor return_location{0};
     Xbyak::Label return_site;
     bool pc_in_rax = false;  // the A64SetPC being emitted ends the block: its value goes to rax, a miss stores it
@@ -272,13 +275,64 @@ protected:
         void fill(const FastDispatchEntry& v) { std::fill(begin(), end(), v); }
         FastDispatchEntry* table;
     } fast_dispatch_table{code};
-    // x86Sim shared translations: original first 8 bytes of each unlinked jg/jz/jmp patch site
-    void EmitSharedPatchSite(int kind, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    void WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    // The first 8 bytes of an unlinked site: `mov rax, imm64` (48 B8) and the low 6 bytes of the target PC
-    // (x86Sim Speed 6: computed instead of kept in a site -> head map, 48 MB for SpringBoard).
-    static u64 UnlinkedHead(const IR::LocationDescriptor& target_desc) {
-        return 0xB848u | (A64::LocationDescriptor{target_desc}.PC() << 16);
+    // x86Sim: a link site of shared translations: `jcc rel32` (cc: the x64 condition) or `jmp rel32` (kJmp). Linked, it
+    // goes to its target's code; a jmp to the code right behind it is a nop. Not linked, it goes to its way out,
+    // `mov rax, pc; jmp unlinked`: in the cold area, or behind the block (LateWayOut). Linking changes the rel32, of a
+    // jmp all 5 bytes, at once (PatchCode).
+    // The guest's calls too: `call rel32` (kCall), to the kCallEntry in front of the target's entry.
+    static constexpr int kJmp = -1, kCall = -2;
+    void EmitLink(int cc, const IR::LocationDescriptor& target, const void* unlinked);
+    void PatchLink(PatchInformation::Kind kind, CodePtr site, u32 stub, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) override;
+    // Where a site that is not linked goes
+    static const u8* WayOut(const u8* site, u32 stub, const IR::LocationDescriptor& target_desc);
+    static constexpr size_t SiteSize(PatchInformation::Kind kind) { return kind == PatchInformation::JCC ? 6 : 5; }
+    // A saved link of a code section of that size
+    static bool ValidLink(u32 site_off, u32 kind, u64 code_size) {
+        const auto k = static_cast<PatchInformation::Kind>(kind & 0xFF);
+        return k == PatchInformation::FALL || (k <= PatchInformation::CALL && u64(site_off) + SiteSize(k) <= code_size);
+    }
+    struct LateWayOut {
+        const u8* site;
+        u64 pc;
+        const void* unlinked;
+    };
+    std::vector<LateWayOut> late_ways_out;  // of the block being emitted
+    void EmitLateWaysOut();
+    const u8* link_end = nullptr;  // the end of the last link site and its halt exit: nothing runs on from here but a nop
+    // x86Sim: in a builder (aot_successors) a block that is translated right behind the jump to it takes the jump's place: the
+    // block before it runs on into it (PatchInformation::FALL). The jump that ends at link_end:
+    struct Jump {
+        const u8* begin = nullptr;  // with its prefixes (null: none)
+        u32 size = 0;
+        u32 site = 0;  // PatchTable::Added
+        u64 from = 0, target = 0;
+    };
+    Jump last_jump;
+    u64 emitting = 0;  // the block being emitted
+    Jump TakeJump(u64 location);
+    void KeepJump(const Jump& jump, const std::array<u8, 16>& bytes);
+    // x86Sim: what a block hardly ever runs (the ways out while it is not linked, or halted) does not lie between the
+    // blocks, where it was a third of the bytes of small ones, but in cold areas: pieces of the code space, each for the
+    // code behind it. X86SIM_A64_COLD_AREAS=0: behind each block.
+    const bool cold_on;
+    u8* cold_at = nullptr;
+    u8* cold_end = nullptr;
+    const u8* cold_from = nullptr;                   // where the code began that the areas' size follows
+    std::vector<std::pair<u32, u32>> cold_areas;     // (offset from the code's begin, size), saved with the code
+    u64 loaded_code_size = 0;                        // of a file's code at the code's begin (LoadPersistentCache)
+    void ReserveCold();
+    bool ColdRoom(size_t bytes) const { return cold_on && cold_at + bytes + 16 <= cold_end; }
+    template<typename F>
+    const u8* EmitCold(size_t align, F&& emit) {
+        const CodePtr back = code.getCurr();
+        code.SetCodePtr(cold_at);
+        code.align(align);
+        const u8* const at = code.getCurr<const u8*>();
+        emit();
+        cold_at = code.getCurr<u8*>();
+        ASSERT(cold_at <= cold_end);
+        code.SetCodePtr(back);
+        return at;
     }
     void ClearFastDispatchTable();
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in kPinnedHosts
@@ -327,17 +381,13 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;  // x86Sim: a return without a prediction: dispatches to X30
     const void* terminal_handler_return_miss;   // ... in place of a `ret`
-    // x86Sim: guest calls. Unlinked and halted ones find the guest PC they go to behind their return site.
-    const void* terminal_handler_call_unlinked;  // called
-    const void* terminal_handler_call_dispatch;  // called, the guest PC in rax
-    const void* terminal_handler_call_halted;    // the return site in rcx
+    const void* terminal_handler_call_dispatch;  // x86Sim: a guest call that is not linked: called, the guest PC in rax
     const void* terminal_handler_rsb_stale = nullptr;  // drops this thread's pairs (rcx: the new generation), dispatches
     const void* terminal_handler_fast_dispatch_hint = nullptr;
-    // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
+    // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitLink)
     const void* terminal_handler_store_pc_dispatch = nullptr;
     const void* terminal_handler_store_pc_return = nullptr;
-    // a shared link site: 10-byte `mov rax, pc` head + jcc (6) / jmp (5)
-    static constexpr size_t SharedSiteSize(int kind) { return kind == 2 ? 15 : 16; }
+    const void* terminal_handler_store_pc_halt = nullptr;  // out of the run loop
     // x86Sim Perf 1: the code pointer pushed for a return whose block is not linked (not translated yet, or a site in the
     // mapped AOT image, whose sites are only linked at load to blocks of the image): the dispatch to X30, which probes
     // the table inline and calls LookupBlock only on a real miss. Like a FastDispatchHint terminal it does not check
@@ -465,14 +515,12 @@ protected:
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
-    void EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) override;
-    void EmitPatchCall(CodePtr target_code_ptr) override;
     void EmitPatchRel32(u8 opcode, CodePtr target);
-    void AlignPatch(size_t offset, size_t size);  // the bytes [offset, offset + size) from here on will be patched
+    void AlignPatch(size_t offset, size_t size);  // the bytes [offset, offset + size) of the next instruction will be patched
     static void PatchCode(const void* at, const void* bytes, size_t size);
-    static s32 UnlinkedJccRel(const u8* site, const IR::LocationDescriptor& target_desc);
     void EmitCondBranch(u8 cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step, bool store_nzcv);
     u64 next_pc = 0;  // the instruction after the block being emitted
+    bool Follows(const IR::Terminal& way) const;  // way out `way` leads to `following`
 };
 
 }  // namespace Dynarmic::Backend::X64

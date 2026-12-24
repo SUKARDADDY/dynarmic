@@ -25,11 +25,32 @@ class BlockOfCode;
 struct A64JitState {
     using ProgramCounterType = u64;
 
-    // x86Sim Perf 20: r15 points kR15Bias bytes into the state, so reg[0..30] and sp ([-128, +120]) are disp8 operands
-    // (x16-x30 and sp took a 4-byte displacement each); every r15-relative offset is JSO(field).
-    static constexpr std::ptrdiff_t kR15Bias = 128;
+    // x86Sim Perf 20: r15 points kR15Bias bytes into the state, so what blocks use most is a disp8 operand (3 bytes less
+    // each): x2-x30, the halt check, the dispatch mask and the base of the return table ([-128, +127]). x0, x1 and sp are
+    // pinned. Every r15-relative offset is JSO(field).
+    static constexpr std::ptrdiff_t kR15Bias = 144;
 
     std::array<u64, 31> reg{};
+    volatile u32 halt_reason = 0;
+    // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
+    // that block code inlines (shared image code cannot embed it)
+    u32 fd_mask = 0;
+
+    // x86Sim: return prediction. A call stores {return PC, its return site} in the pair its SP selects; a return looks in
+    // the pair of its own SP (functions return with the SP they were called with) and goes to that site when the PC is
+    // X30 (A64EmitX64::EmitReturn, EmitReturnSite). It replaced a 32-entry ring: no index to load, wrap and store, and a
+    // longjmp or a stack switch leaves nothing out of step. Only blocks with FPCR 0 use it, so the PC is the whole
+    // location. A pair without a prediction holds the handler that dispatches to X30, right whatever its PC is.
+    static constexpr size_t RSBSize = 512;  // u64s: 256 pairs (4 KB of stack). MUST be a power of 2.
+    static constexpr u32 RSBMask = (RSBSize / 2 - 1) * 16;  // SP -> byte offset of its pair
+    alignas(16) std::array<u64, RSBSize> rsb_codeptrs{};
+    void ResetRSB(const void* miss) {  // (another thread may do this: ClearCache)
+        __atomic_store_n(&exclusive_state_unbiased, u8(0xFF), __ATOMIC_RELAXED);
+        for (size_t i = 1; i < RSBSize; i += 2) {
+            __atomic_store_n(&rsb_codeptrs[i], reinterpret_cast<u64>(miss), __ATOMIC_RELAXED);
+        }
+    }
+
     u64 sp = 0;
     u64 pc = 0;
 
@@ -55,7 +76,6 @@ struct A64JitState {
     // For internal use (See: BlockOfCode::RunCode)
     u32 guest_MXCSR = 0x00001f80;
     u32 asimd_MXCSR = 0x00009fc0;
-    volatile u32 halt_reason = 0;
 
     // Exclusive state
     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
@@ -66,22 +86,7 @@ struct A64JitState {
     std::array<u8, kR15Bias - 1> exclusive_state_pad{};
     u8 exclusive_state_unbiased = 0xFF;
 
-    // x86Sim: return prediction. A call stores {return PC, its return site} in the pair its SP selects; a return looks in
-    // the pair of its own SP (functions return with the SP they were called with) and goes to that site when the PC is
-    // X30 (A64EmitX64::EmitReturn, EmitReturnSite). It replaced a 32-entry ring: no index to load, wrap and store, and a
-    // longjmp or a stack switch leaves nothing out of step. Only blocks with FPCR 0 use it, so the PC is the whole
-    // location. A pair without a prediction holds the handler that dispatches to X30, right whatever its PC is.
-    static constexpr size_t RSBSize = 512;  // u64s: 256 pairs (4 KB of stack). MUST be a power of 2.
-    static constexpr u32 RSBMask = (RSBSize / 2 - 1) * 16;  // SP -> byte offset of its pair
-    u32 rsb_ptr = 0;  // unused: the lab's score finds the table by this name
-    alignas(16) std::array<u64, RSBSize> rsb_codeptrs{};
-    void ResetRSB(const void* miss) {  // (another thread may do this: ClearCache)
-        __atomic_store_n(&exclusive_state_unbiased, u8(0xFF), __ATOMIC_RELAXED);
-        for (size_t i = 1; i < RSBSize; i += 2) {
-            __atomic_store_n(&rsb_codeptrs[i], reinterpret_cast<u64>(miss), __ATOMIC_RELAXED);
-        }
-    }
-
+    u32 rsb_ptr = 0;  // unused: the lab's score names it
     u32 fpsr_exc = 0;
     u32 fpsr_qc = 0;
     u32 fpcr = 0;
@@ -118,9 +123,6 @@ struct A64JitState {
     // drops all its pairs where arm64 makes it see new code (svc, Run; ISB: the dispatcher's lookup).
     const volatile std::uint64_t* invalidate_gen_ptr = nullptr;
     std::uint64_t rsb_gen = 0;
-    // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
-    // that block code inlines (shared image code cannot embed it)
-    std::uint32_t fd_mask = 0;
     // x86Sim: pinned host registers (a bit per x86 number) an access to guest memory uses for something else right now
     // (RegAlloc::BorrowPinned): their guest registers are in this state, not in the host registers
     std::uint32_t pinned_in_state = 0;
@@ -130,6 +132,7 @@ struct A64JitState {
 #    pragma warning(pop)
 #endif
 
+static_assert(offsetof(A64JitState, rsb_codeptrs) + 8 - A64JitState::kR15Bias <= 127);
 static_assert(offsetof(A64JitState, exclusive_state_unbiased) == offsetof(A64JitState, exclusive_state) + A64JitState::kR15Bias);
 
 using CodePtr = const void*;

@@ -76,14 +76,11 @@ constexpr u64 kCachedBlockReach = 4096;
 constexpr u64 kCachedBlockLookBack = Optimization::kNzcvLookaheadReach;
 static_assert(Optimization::kNzcvLookaheadReach <= kCachedBlockReach);
 
-// x86Sim: a return site's `jmp rel32` (PatchInformation::MOV_RCX) and a guest call's `call rel32` (CALL): rel32 at +1.
-// Behind the return site of a direct call is the guest PC it calls.
+// x86Sim: a return site's `jmp rel32` (PatchInformation::MOV_RCX): rel32 at +1
 constexpr u64 kReturnSiteSize = 5;
 
-// x86Sim: a conditional link site, `jcc rel32`, and how far behind it its way out starts at most (EmitCondBranch: the
-// other way out is a flag store, a halt check and a link site at most)
-constexpr u64 kJccSiteSize = 6;
-constexpr u64 kJccReach = 96;
+// x86Sim: cold areas: a new one when less than kColdMin bytes are left or the code is kColdReach past what is left
+constexpr size_t kColdAreaMin = 4096, kColdAreaMax = 32768, kColdMin = 1024, kColdReach = 192 * 1024;
 
 using namespace Xbyak::util;
 
@@ -134,7 +131,10 @@ A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
 }
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
-        : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+        : EmitX64(code), conf(conf), jit_interface{jit_interface}, cold_on(conf.shared_translations && [] {
+              const char* const e = std::getenv("X86SIM_A64_COLD_AREAS");
+              return !e || std::atoi(e) != 0;
+          }()) {
     atomic_patch_sites = conf.shared_translations;
     GenMemory128Accessors();
     GenPinnedAccessors();
@@ -271,6 +271,17 @@ std::string A64EmitX64::BlockCountHistogram() {
         s += buf;
     }
     return s;
+}
+
+// x86Sim: how often the block at entry ran (its bit width), when blocks count
+static u64 RunsClass(const u8* entry) {
+    constexpr std::array<u8, 3> prologue{0x50, 0x48, 0xB8};  // push rax; mov rax, &count (Emit)
+    if (!g_bc_on || std::memcmp(entry, prologue.data(), prologue.size()) != 0) {
+        return 0;
+    }
+    const u32* count;
+    std::memcpy(&count, entry + prologue.size(), sizeof count);
+    return static_cast<u64>(std::bit_width(__atomic_load_n(count, __ATOMIC_RELAXED)));
 }
 
 namespace {
@@ -535,6 +546,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     }
     if (aot_successors) {
         CollectSuccessors(block.TerminalRef(), *aot_successors);
+        // the way to the next instruction last: a builder that takes the last one first gets the function in its order (kNextPc)
+        std::stable_partition(aot_successors->begin(), aot_successors->end(), [&](u64 d) { return d != block.EndLocation().Value(); });
         for (const auto& inst : block) {
             if (inst.GetOpcode() == IR::Opcode::A64PushReturn) {
                 aot_successors->push_back(inst.GetArg(0).GetU64());
@@ -604,7 +617,20 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     // Start emitting.
     // x86Sim Load 1: block entries 4-byte aligned (were 16). With the two guard int3s a block's tail padding averaged
     // ~10 bytes: ~10% of the AOT image, whose slab cannot hold the whole hot set, and of every hot code line.
-    EmitCallEntry(4);
+    // x86Sim: not aligned with cold areas: a block begins where the jump to it, at the end of the one before, becomes a nop
+    if (cold_on) {
+        ReserveCold();
+    }
+    emitting = block.Location().Value();
+    const Jump jump = TakeJump(emitting);
+    std::array<u8, 16> jump_bytes{};
+    if (jump.begin) {
+        std::memcpy(jump_bytes.data(), jump.begin, jump.size);
+        code.SetCodePtr(jump.begin);
+        code.mov(cl, kCallEntry);  // (no block expects anything in rcx)
+    } else {
+        EmitCallEntry(cold_on ? 1 : 4);
+    }
     const u8* const entrypoint = code.getCurr();
     if (g_bc_on && !ctx.IsSingleStep()) {
         if (!g_bc_counts) {
@@ -614,7 +640,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         const u32 i = g_bc_n.fetch_add(1);
         if (i < kBcMax) {
             g_bc_insns[i] = static_cast<u16>(std::min<size_t>(block.CycleCount(), 65535));
-            code.push(rax);
+            code.push(rax);  // (RunsClass)
             code.mov(rax, reinterpret_cast<u64>(&g_bc_counts[i]));
             code.inc(dword[rax]);
             code.pop(rax);
@@ -760,14 +786,16 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_zf_is_check_bit = false;
         host_cf_is_check_bit = false;
     }
-    rcx_is_return_site = in_call && prev_inst->GetOpcode() == IR::Opcode::A64PushReturn;
     EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     ASSERT(!in_call);
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
     host_cf_is_check_bit = false;
-    code.int3();
+    if (!cold_on || code.getCurr<const u8*>() != link_end || !late_ways_out.empty()) {
+        EmitLateWaysOut();
+        code.int3();
+    }
 
     for (auto& deferred_emit : ctx.deferred_emits) {
         deferred_emit();
@@ -776,6 +804,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         code.int3();  // Load 1: the guard after deferred code only when there is some (one int3 already ends the terminal)
     }
     EmitLateRecords(ctx);
+    if (jump.begin && ctx.has_host_call) {
+        KeepJump(jump, jump_bytes);
+    } else if (jump.begin) {
+        block_descriptors.find(IR::LocationDescriptor{jump.from}).value().size -= jump.size - static_cast<size_t>(entrypoint - jump.begin);
+        falls.push_back(StaticImage::Link::Fall(jump.target, jump.from));
+        patch_information.Fall(jump.site);
+    }
 
     const size_t size = static_cast<size_t>(code.getCurr() - entrypoint);
 
@@ -1031,7 +1066,7 @@ constexpr u64 kWholeSlab = ~0ull;
 
 // The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
 // and an index in another format would be refused by every process and never replaced.
-constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '5'};
+constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '6'};
 struct PersistHeader {
     char magic[8];
     u8 uuid[16];
@@ -1049,8 +1084,7 @@ struct PersistHeader {
 struct LinkPersist {
     u64 target;  // LocationDescriptor of the linked-to block
     u32 site_off;
-    u8 kind;     // PatchInformation::Kind (JG/JZ/JMP, and MOV_RCX since Speed 25, JCC)
-    u8 pad[3]{};
+    u32 kind;  // PatchInformation::Kind (JMP, JCC, and MOV_RCX since Speed 25), and the site's stub << 8 (EmitLink)
 };
 
 // fault/resume are code_begin-relative; callback is rebound on load via the live fallback table
@@ -1151,7 +1185,6 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // execute stale absolute Imm64s (warm MAPERR root cause).
     std::vector<PersistEntry> entries;
     entries.reserve(block_descriptors.size());
-    std::vector<bool> in_persisted(code_size - base_off, false);
     // Speed 7: used static blocks are only in the live bitset
     std::vector<std::pair<IR::LocationDescriptor, BlockDescriptor>> all_blocks(block_descriptors.begin(), block_descriptors.end());
     for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
@@ -1178,14 +1211,40 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         if (eoff >= code_size || eoff < base_off) {
             continue;
         }
+        entries.push_back(e);
+    }
+    // The blocks that run on into the next one, last first: without that one they are not saved either
+    std::vector<StaticImage::Link> saved_falls = falls;
+    if (static_image.active) {
+        std::copy_if(static_image.links, static_image.links + static_image.n_links, std::back_inserter(saved_falls),
+                     [](const auto& l) { return (l.kind & 0xFF) == PatchInformation::FALL; });
+    }
+    if (!saved_falls.empty()) {
+        tsl::robin_set<u64, PcHash> saved;
+        saved.reserve(entries.size());
+        for (const auto& e : entries) {
+            saved.insert(e.location_descriptor);
+        }
+        std::reverse(saved_falls.begin(), saved_falls.end());
+        for (bool more = true; more;) {
+            more = false;
+            for (const auto& l : saved_falls) {
+                more |= !saved.count(l.target) && saved.erase(l.From()) != 0;
+            }
+        }
+        std::erase_if(saved_falls, [&](const auto& l) { return !saved.count(l.From()); });
+        std::erase_if(entries, [&](const PersistEntry& e) { return !saved.count(e.location_descriptor); });
+    }
+    if (entries.empty()) {
+        return 0;
+    }
+    std::vector<bool> in_persisted(code_size - base_off, false);
+    for (const auto& e : entries) {
+        const u64 eoff = reinterpret_cast<u64>(e.entrypoint) - begin_u;
         const u64 eend = std::min(eoff + static_cast<u64>(e.size), code_size);
         for (u64 i = eoff; i < eend; i++) {
             in_persisted[i - base_off] = true;
         }
-        entries.push_back(e);
-    }
-    if (entries.empty()) {
-        return 0;
     }
 
     // Drop reloc entries whose Imm64 sits outside the saved slab (prelude / truncated).
@@ -1243,66 +1302,64 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         patch_information.ForEach(f);
         for (size_t i = 0; static_image.active && i < static_image.n_links; i++) {
             const auto& l = static_image.links[i];
-            f(l.target, static_cast<PatchInformation::Kind>(l.kind), static_cast<CodePtr>(static_image.code_begin + l.site_off));
+            if ((l.kind & 0xFF) != PatchInformation::FALL) {
+                f(l.target, static_cast<PatchInformation::Kind>(l.kind & 0xFF), static_cast<CodePtr>(static_image.code_begin + l.site_off), l.kind >> 8);
+            }
         }
     };
 
     // Scrub HostCall / unlisted gaps so a mid-block rel32 into them cannot run ASLR-stale code.
     // Deferred abort stubs live inside block.size (Emit runs deferred_emits before sizing).
     std::vector<u8> slab(code_size - base_off, 0xCC);
+    const auto keep = [&](u64 off, u64 size) {
+        if (off >= base_off && off < code_size) {
+            std::memcpy(slab.data() + (off - base_off), begin + off, static_cast<size_t>(std::min(size, code_size - off)));
+        }
+    };
+    // The cold areas as they are: only saved blocks lead into them. Those of a loaded file are not known here: all of its code
+    keep(0, loaded_code_size);
+    for (const auto& [off, size] : cold_areas) {
+        keep(off, size);
+    }
     for (const auto& e : entries) {
         const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
-        const u64 sz = std::min(static_cast<u64>(e.size), code_size - off);
-        std::memcpy(slab.data() + (off - base_off), begin + off, static_cast<size_t>(sz));
+        keep(off, e.size);
         if (off > base_off) {
             slab[off - base_off - 1] = kCallEntry;
         }
     }
-    if (atomic_patch_sites) {
-        for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
-            const u64 site_addr = reinterpret_cast<u64>(site);
-            if (kind <= PatchInformation::JMP && site_addr >= begin_u + base_off && site_addr + 8 <= end_u && in_persisted[site_addr - begin_u - base_off]) {
-                const u64 head = UnlinkedHead(IR::LocationDescriptor{target});
-                std::memcpy(slab.data() + (site_addr - begin_u - base_off), &head, 8);
-            }
-        });
+    // Every link site in its unlinked form, the return sites too (x86Sim Speed 25): the target block
+    // may not be persisted at all (the slab is int3 filler there). The loader links them. The handler is in the prelude,
+    // at the same distance in every process.
+    std::vector<LinkPersist> links;
+    for (const auto& l : saved_falls) {
+        links.push_back({l.target, l.site_off, l.kind});
     }
-    for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
+    for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site, u32 stub) {
         const u64 sa = reinterpret_cast<u64>(site);
-        if (kind == PatchInformation::JCC && sa >= begin_u + base_off && sa + kJccSiteSize <= end_u && in_persisted[sa - begin_u - base_off]) {
-            const s32 rel = UnlinkedJccRel(static_cast<const u8*>(site), IR::LocationDescriptor{target});
-            std::memcpy(slab.data() + (sa + 2 - begin_u - base_off), &rel, 4);
-        }
-    });
-    // x86Sim Speed 25: the calls and return sites are saved in their unlinked form like the others: the target block may
-    // not be persisted at all (the slab is int3 filler there). The loader links them. The handlers are in the prelude, at
-    // the same distance in every process.
-    for_each_site([&](u64, PatchInformation::Kind kind, CodePtr site) {
-        const u64 sa = reinterpret_cast<u64>(site);
-        const bool call = kind == PatchInformation::CALL;
-        if ((kind != PatchInformation::MOV_RCX && !call) || sa < begin_u + base_off || sa + kReturnSiteSize > end_u || !in_persisted[sa - begin_u - base_off]) {
+        if (sa < begin_u + base_off || sa + SiteSize(kind) > end_u || !in_persisted[sa - begin_u - base_off]) {
             return;
         }
-        const s32 rel = static_cast<s32>(reinterpret_cast<s64>(call ? terminal_handler_call_unlinked : UnlinkedRsbTarget()) - static_cast<s64>(sa + kReturnSiteSize));
-        std::memcpy(slab.data() + (sa + 1 - begin_u - base_off), &rel, 4);
+        u8* const saved = slab.data() + (sa - begin_u - base_off);
+        const u8* const next = static_cast<const u8*>(site) + SiteSize(kind);
+        const auto put = [&](const void* to) {
+            const s32 rel = static_cast<s32>(static_cast<const u8*>(to) - next);
+            std::memcpy(saved + SiteSize(kind) - 4, &rel, 4);
+        };
+        if (kind == PatchInformation::MOV_RCX) {
+            put(UnlinkedRsbTarget());
+        } else if (atomic_patch_sites || kind == PatchInformation::CALL) {
+            if (kind == PatchInformation::JMP) {
+                saved[0] = 0xE9;
+            }
+            put(WayOut(static_cast<const u8*>(site), stub, IR::LocationDescriptor{target}));
+        }
+        links.push_back({target, static_cast<u32>(sa - begin_u), static_cast<u32>(kind) | stub << 8});
     });
     std::vector<u8> pool(static_cast<size_t>(code.GetConstantPoolUsedBytes()));
     if (!pool.empty() && pool.size() <= code.GetConstantPoolTotalBytes()) {
         std::memcpy(pool.data(), code.GetConstantPoolData(), pool.size());
     }
-
-    std::vector<LinkPersist> links;
-    for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
-        const u64 sa = reinterpret_cast<u64>(site);
-        if (sa < begin_u + base_off || sa + (kind == PatchInformation::MOV_RCX || kind == PatchInformation::CALL ? kReturnSiteSize : 8) > end_u || !in_persisted[sa - begin_u - base_off]) {
-            return;
-        }
-        LinkPersist l{};
-        l.target = target;
-        l.site_off = static_cast<u32>(sa - begin_u);
-        l.kind = static_cast<u8>(kind);
-        links.push_back(l);
-    });
 
     // header bases (live addresses) are taken under the lock too
     PersistHeader hdr{};
@@ -1361,7 +1418,8 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     }
     for (const auto& e : entries) {
         const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
-        const u64 sz = e.size;
+        // a file of blocks that count is for training only: RunsClass above the size (no loader takes such a block)
+        const u64 sz = e.size | RunsClass(static_cast<const u8*>(e.entrypoint)) << 32;
         const u64 desc = e.location_descriptor;
         if (std::fwrite(&desc, 8, 1, f) != 1 || std::fwrite(&off, 8, 1, f) != 1 || std::fwrite(&sz, 8, 1, f) != 1) {
             return fail_close();
@@ -1960,6 +2018,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
             }
             if (ok) {
                 code.SetCodePtr(begin + hdr.code_size);
+                loaded_code_size = hdr.code_size;
                 std::fclose(f);
                 patch_information.clear();
                 ClearFastDispatchTable();
@@ -2135,6 +2194,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                      fm_bound, fm_entries.size(), fm_call_patched);
     }
     code.SetCodePtr(begin + hdr.code_size);
+    loaded_code_size = hdr.code_size;
     code.DisableWriting();
     std::fclose(f);
 
@@ -2168,8 +2228,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         // image: every return in image code reached its return site through the dispatcher (cold Settings: tens of
         // millions of C++ lookups; since Perf 1b through the fast dispatch handler's table probe).
         for (const auto& l : links) {
-            const u64 len = l.kind == PatchInformation::MOV_RCX || l.kind == PatchInformation::CALL ? kReturnSiteSize : 8;
-            if (static_cast<u64>(l.site_off) + len <= hdr.code_size && l.kind <= PatchInformation::CALL) {
+            if (ValidLink(l.site_off, l.kind, hdr.code_size)) {
                 sl.push_back({l.target, l.site_off, l.kind});
             }
         }
@@ -2205,7 +2264,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                     t = static_image.Index(l.target);
                 }
                 if (t < static_image.n_blocks && static_image.blocks[t].desc == l.target) {
-                    PatchSite(static_cast<PatchInformation::Kind>(l.kind), begin + l.site_off, IR::LocationDescriptor{l.target}, begin + static_image.blocks[t].off);
+                    PatchSite(static_cast<PatchInformation::Kind>(l.kind & 0xFF), begin + l.site_off, l.kind >> 8, IR::LocationDescriptor{l.target}, begin + static_image.blocks[t].off);
                     linked++;
                 }
             }
@@ -2241,13 +2300,17 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     // Rebuild link sites (the slab holds every site in its unlinked form) and link callers to loaded blocks.
     if (!lazy) {
         patch_information.clear();
+        falls.clear();
     }
     for (const auto& l : (lazy ? decltype(links){} : links)) {
-        if (static_cast<u64>(l.site_off) + 10 > hdr.code_size || l.kind > PatchInformation::CALL) {
+        const auto kind = static_cast<PatchInformation::Kind>(l.kind & 0xFF);
+        if (kind == PatchInformation::FALL) {
+            falls.push_back({l.target, l.site_off, l.kind});
+        }
+        if (kind == PatchInformation::FALL || !ValidLink(l.site_off, l.kind, hdr.code_size)) {
             continue;
         }
-        CodePtr site = begin + l.site_off;
-        patch_information.Add(IR::LocationDescriptor{l.target}, static_cast<PatchInformation::Kind>(l.kind), site);
+        patch_information.Add(IR::LocationDescriptor{l.target}, kind, begin + l.site_off, l.kind >> 8);
     }
     if (!lazy && !std::getenv("X86SIM_A64_JITCACHE_NOLINK")) {
         code.EnableWriting();
@@ -2543,6 +2606,11 @@ void A64EmitX64::ClearCache() {
     fastmem_patch_info.clear();
     fastmem_recompile_markers.clear();
     reloc_entries.clear();
+    last_jump = {};
+    cold_at = cold_end = nullptr;
+    cold_from = nullptr;
+    cold_areas.clear();
+    loaded_code_size = 0;
     for (A64JitState* s : threads) {
         s->ResetRSB(ReturnMiss());
     }
@@ -3207,23 +3275,16 @@ void A64EmitX64::GenTerminalHandlers() {
 
     }
 
-    // x86Sim Load 1: the tails of shared (AOT image) link sites. An unlinked site is `mov rax, pc` (its patchable head)
-    // then one jcc/jmp here; these store rax as the guest PC and go on to the fast dispatch probe or out of the run
-    // loop. The `mov [r15 + pc], rax` was 7 bytes in every exit, dead once linked (~a fifth of the bytes of hot code
-    // lines with the alignment padding), in the image code the AOT slab cannot fit all of.
+    // x86Sim Load 1: the end of the ways out of shared link sites (EmitLink): these store rax as the guest PC and go on to
+    // the fast dispatch probe or out of the run loop.
     code.align();
     terminal_handler_store_pc_return = code.getCurr<const void*>();
     code.mov(qword[r15 + JSO(pc)], rax);
     code.jmp(code.GetReturnFromRunCodeAddress());
-    terminal_handler_call_halted = code.getCurr<const void*>();
-    code.mov(rax, qword[rcx + kReturnSiteSize]);
+    terminal_handler_store_pc_halt = code.getCurr<const void*>();
     code.mov(qword[r15 + JSO(pc)], rax);
     code.jmp(code.GetForceReturnFromRunCodeAddress());
-    terminal_handler_call_unlinked = code.getCurr<const void*>();
-    code.pop(rcx);
-    code.mov(rax, qword[rcx + kReturnSiteSize]);
     Xbyak::Label store_pc_dispatch, returned;
-    code.jmp(store_pc_dispatch);
     terminal_handler_call_dispatch = code.getCurr<const void*>();
     code.pop(rcx);
     code.jmp(store_pc_dispatch);
@@ -3308,28 +3369,36 @@ void A64EmitX64::EmitReturnSite() {
     const auto block = GetBasicBlock(return_location);
     patch_information.Add(return_location, PatchInformation::MOV_RCX, code.getCurr());
     EmitPatchMovRcx(block ? block->entrypoint : nullptr);
+    link_end = code.getCurr<const u8*>();
 }
 
 void A64EmitX64::EmitCallLink(const IR::LocationDescriptor& target, bool check_halt) {
+    const u64 pc = A64::LocationDescriptor{target}.PC();
+    const u8* halted = nullptr;
     if (check_halt) {
-        if (!rcx_is_return_site) {
-            code.lea(rcx, ptr[rip + return_site]);
-        }
         code.cmp(dword[r15 + JSO(halt_reason)], 0);
-        code.jne(terminal_handler_call_halted);
+        if (ColdRoom(15)) {
+            code.jne(EmitCold(1, [&] {
+                code.mov(rax, pc);
+                code.jmp(terminal_handler_store_pc_halt);
+            }));
+        } else {
+            halted = code.getCurr<const u8*>();
+            code.db(0x0F);
+            code.db(0x85);
+            code.dd(0);
+        }
     }
     // the rel32 of the call and the one of the jmp behind it (AlignPatch)
     const size_t at = reinterpret_cast<uintptr_t>(code.getCurr()) & 15;
-    if (at >= 7 && at <= 9) {
-        code.nop(10 - at);
-    } else if (at >= 12 && at <= 14) {
-        code.nop(15 - at);
+    for (size_t n = at >= 7 && at <= 9 ? 10 - at : at >= 12 && at <= 14 ? 15 - at : 0; n; n--) {
+        code.db(0x2E);
     }
-    const auto block = GetBasicBlock(target);
-    patch_information.Add(target, PatchInformation::CALL, code.getCurr());
-    EmitPatchCall(block ? block->entrypoint : nullptr);
+    EmitLink(kCall, target, terminal_handler_call_dispatch);
+    if (halted) {
+        late_ways_out.push_back({halted, pc, terminal_handler_store_pc_halt});  // behind the call's (WayOut)
+    }
     EmitReturnSite();
-    code.dq(A64::LocationDescriptor{target}.PC());
 }
 
 // `push; ret` in place of a jump: the host predicts it with the return stack that the guest's call filled (see kCallEntry)
@@ -4053,12 +4122,41 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
         return;
     }
 
+    if (conf.shared_translations) {
+        const u64 pc = A64::LocationDescriptor{terminal.next}.PC();
+        const auto halt = [&] {
+            code.mov(rax, pc);
+            code.jmp(terminal_handler_store_pc_halt);
+        };
+        if (conf.enable_cycle_counting) {
+            code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+            EmitLink(0xF, terminal.next, terminal_handler_store_pc_return);  // g
+        } else {
+            code.cmp(dword[r15 + JSO(halt_reason)], 0);
+            if (Follows(terminal) && ColdRoom(15)) {
+                code.jne(EmitCold(1, halt));
+                EmitLink(kJmp, terminal.next, terminal_handler_store_pc_dispatch);
+                return;
+            }
+            // x86Sim RAM 14: an unlinked site goes on through the fast dispatch probe (in the JIT, no Run() round trip):
+            // image sites are not linked to live-translated code (that wrote into the shared image pages: ~1 GB of
+            // private copies per iPhone), so this is their common path.
+            EmitLink(0x4, terminal.next, terminal_handler_store_pc_dispatch);  // z
+        }
+        if (ColdRoom(15)) {
+            code.jmp(EmitCold(1, halt), code.T_NEAR);
+        } else {
+            late_ways_out.push_back({code.getCurr<const u8*>(), pc, terminal_handler_store_pc_halt});
+            code.db(0xE9);
+            code.dd(0);
+        }
+        link_end = code.getCurr<const u8*>();
+        return;
+    }
+
     if (conf.enable_cycle_counting) {
         code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
 
-        if (conf.shared_translations) {
-            AlignPatch(0, 8);
-        }
         patch_information.Add(terminal.next, PatchInformation::JG, code.getCurr());
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
             EmitPatchJg(terminal.next, next_bb->entrypoint);
@@ -4068,9 +4166,6 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
     } else {
         code.cmp(dword[r15 + JSO(halt_reason)], 0);
 
-        if (conf.shared_translations) {
-            AlignPatch(0, 8);
-        }
         patch_information.Add(terminal.next, PatchInformation::JZ, code.getCurr());
         if (const auto next_bb = GetBasicBlock(terminal.next)) {
             EmitPatchJz(terminal.next, next_bb->entrypoint);
@@ -4093,7 +4188,8 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
     }
 
     if (conf.shared_translations) {
-        AlignPatch(0, 5);  // (linked: a jmp rel32)
+        EmitLink(kJmp, terminal.next, terminal_handler_store_pc_dispatch);
+        return;
     }
     patch_information.Add(terminal.next, PatchInformation::JMP, code.getCurr());
     if (auto next_bb = GetBasicBlock(terminal.next)) {
@@ -4162,15 +4258,23 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool in
     code.movq(rcx, xmm0);
     code.cmp(rcx, key);
     if (in_call) {
-        Xbyak::Label miss;
-        code.jne(miss);
+        const auto miss = [&] { code.call(terminal_handler_call_dispatch); };
+        const bool cold = ColdRoom(5);
+        Xbyak::Label not_there;
+        if (cold) {
+            code.jne(EmitCold(1, miss));
+        } else {
+            code.jne(not_there);
+        }
         code.pextrq(rcx, xmm0, 1);
         code.dec(rcx);  // to its kCallEntry
         AlignPatch(3, 4);
         code.call(rcx);
         EmitReturnSite();
-        code.L(miss);
-        code.call(terminal_handler_call_dispatch);
+        if (!cold) {
+            code.L(not_there);
+            miss();
+        }
         return;
     }
     code.jne(terminal_handler_store_pc_dispatch);
@@ -4194,11 +4298,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::If terminal, IR::LocationDescriptor 
 }
 
 // x86Sim: the ways out of a block on a guest conditional branch (cc: the x64 condition of then_). One of them, if it can
-// be, is linked by the conditional jump itself, the other by the jmp after it: the way to the next instruction, which
-// 3 of 4 times is the one taken, else the branch's. It must be a forward link (a backward one checks halt_reason first)
-// with no flags to store on the way (store_nzcv: NzcvStore::AtExit).
-// The site (PatchInformation::JCC) is `jcc rel32`, its rel32 patched. Not linked, it
-// goes to its `mov rax, pc; jmp handler` behind the other way out (UnlinkedJccRel).
+// be, is linked by the conditional jump itself, the other by the jmp after it: the one whose block comes right behind
+// (`following`: that jmp is a nop then), else the branch's: the way to the next instruction is the one taken 3 of 4 times.
+// The way of the conditional jump must be a forward link (a backward one checks halt_reason first) with no flags to store on
+// the way (store_nzcv: NzcvStore::AtExit).
 void A64EmitX64::EmitCondBranch(u8 cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step, bool store_nzcv) {
     using IR::NzcvNeed;
     const auto need = [&](const IR::Terminal& t) { return store_nzcv ? NeedOfNzcv(t) : NzcvNeed::Nothing; };
@@ -4221,56 +4324,38 @@ void A64EmitX64::EmitCondBranch(u8 cc, const IR::Terminal& then_, const IR::Term
         const auto *const next_link = then_is_next ? then_link : else_link, *const branch_link = then_is_next ? else_link : then_link;
         // a recipe is one move that leaves the flags alone: worth doing for both ways, for the shorter way to `next`
         const bool recipe_first = need(next) == NzcvNeed::Recipe && need(branch) == NzcvNeed::Nothing && forward(next_link) && forward(branch_link);
-        const bool link_next = forward(next_link) && (need(next) == NzcvNeed::Nothing || recipe_first);
-        if (pc(then_link) != pc(else_link) && (link_next || (forward(branch_link) && need(branch) == NzcvNeed::Nothing))) {
+        const bool can_next = forward(next_link) && (need(next) == NzcvNeed::Nothing || recipe_first);
+        const bool can_branch = forward(branch_link) && need(branch) == NzcvNeed::Nothing;
+        if (pc(then_link) != pc(else_link) && (can_next || can_branch)) {
+            const bool link_next = can_next && !(can_branch && Follows(next));
             const auto* const direct = link_next ? next_link : branch_link;
             const IR::Terminal& other = link_next ? branch : next;
-            if (recipe_first) {
+            if (link_next && recipe_first) {
                 EmitStoreNzcvRecipe(exit_recipe);
             }
-            AlignPatch(2, 4);
-            const u8* const site = code.getCurr<const u8*>();
-            code.db(0x0F);
-            code.db(0x80 | (direct == then_link ? cc : cc ^ 1));
-            code.dd(0);
+            EmitLink(direct == then_link ? cc : cc ^ 1, direct->next, terminal_handler_store_pc_dispatch);
             way_out(other, need(other));
-            code.db(0x48);
-            code.db(0xB8);
-            code.dq(pc(direct));
-            code.jmp(terminal_handler_store_pc_dispatch);
-            patch_information.Add(direct->next, PatchInformation::JCC, site);
-            const auto linked = GetBasicBlock(direct->next);
-            const u8* const end = code.getCurr<const u8*>();
-            code.SetCodePtr(site);
-            EmitPatchJcc(direct->next, linked ? linked->entrypoint : nullptr);
-            code.SetCodePtr(end);
             return;
         }
     }
+    const bool then_last = !Follows(else_);
+    const IR::Terminal &first = then_last ? else_ : then_, &last = then_last ? then_ : else_;
     Xbyak::Label pass;
-    code.j_cc(cc, pass);
-    way_out(else_, need(else_));
+    code.j_cc(then_last ? cc : cc ^ 1, pass);
+    way_out(first, need(first));
     code.L(pass);
-    way_out(then_, need(then_));
+    way_out(last, need(last));
 }
 
-// The rel32 of a conditional link site that is not linked: to the first `mov rax, pc` of its target behind it
-s32 A64EmitX64::UnlinkedJccRel(const u8* site, const IR::LocationDescriptor& target_desc) {
-    std::array<u8, 10> way_out{0x48, 0xB8};
-    const u64 pc = A64::LocationDescriptor{target_desc}.PC();
-    std::memcpy(way_out.data() + 2, &pc, 8);
-    const u8* const at = std::search(site + kJccSiteSize, site + kJccSiteSize + kJccReach, way_out.begin(), way_out.end());
-    ASSERT(at != site + kJccSiteSize + kJccReach);
-    return static_cast<s32>(at - (site + kJccSiteSize));
-}
-
-// The site is at the current code pointer
-void A64EmitX64::EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    const u8* const site = code.getCurr<const u8*>();
-    const s32 rel = target_code_ptr && BlockOfCode::InRel32Reach(site, target_code_ptr)
-                      ? static_cast<s32>(static_cast<const u8*>(target_code_ptr) - (site + kJccSiteSize))
-                      : UnlinkedJccRel(site, target_desc);
-    PatchCode(site + 2, &rel, 4);
+bool A64EmitX64::Follows(const IR::Terminal& way) const {
+    const auto* const link = boost::get<IR::Term::LinkBlock>(&way);
+    if (!link || !following) {
+        return false;
+    }
+    if (following == A64::Jit::kNextPc) {
+        return A64::LocationDescriptor{link->next}.PC() == next_pc && !block_descriptors.count(link->next);
+    }
+    return link->next.Value() == following;
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -4278,15 +4363,23 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
     if (stub_pc >= 0) {
         const Xbyak::Reg64 pc{std::exchange(stub_pc, -1)};
         const bool call = in_call;
-        code.jne(fail);
-        EmitTerminal(terminal.then_, initial_location, is_single_step);
-        code.L(fail);
-        code.mov(rax, pc);
-        if (call) {
-            code.call(terminal_handler_call_dispatch);
+        const auto miss = [&] {
+            code.mov(rax, pc);
+            if (call) {
+                code.call(terminal_handler_call_dispatch);
+            } else {
+                code.jmp(is_single_step ? terminal_handler_store_pc_return : terminal_handler_store_pc_dispatch);
+            }
+        };
+        if (ColdRoom(8)) {
+            code.jne(EmitCold(1, miss));
+            EmitTerminal(terminal.then_, initial_location, is_single_step);
             return;
         }
-        code.jmp(is_single_step ? terminal_handler_store_pc_return : terminal_handler_store_pc_dispatch);
+        code.jne(fail, code.T_NEAR);
+        EmitTerminal(terminal.then_, initial_location, is_single_step);
+        code.L(fail);
+        miss();
         return;
     }
     u8 cc = 0x5;  // nz
@@ -4320,9 +4413,12 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDesc
 // x86Sim: link sites are patched while other threads run them. The bytes that change lie in one aligned 16-byte block, which
 // is written at once (cmpxchg16b) and fetched at once, so a thread executes the old ones or the new ones. They were
 // 8-byte aligned: a nop in the way of most block exits.
+// The instruction gets prefixes that do nothing in front, not a nop.
 void A64EmitX64::AlignPatch(size_t offset, size_t size) {
     if (const size_t at = (reinterpret_cast<uintptr_t>(code.getCurr()) + offset) & 15; at + size > 16) {
-        code.nop(16 - at);
+        for (size_t n = 16 - at; n; n--) {
+            code.db(0x2E);
+        }
     }
 }
 
@@ -4347,77 +4443,136 @@ void A64EmitX64::PatchCode(const void* at, const void* bytes, size_t size) {
     }
 }
 
-// x86Sim shared translations. A jg/jz/jmp site always holds its unlinked form (mov rax, pc; mov [r15+pc], rax;
-// jcc/jmp dispatcher; 23/22 bytes). Linking replaces only the first 8 bytes, atomically (PatchCode):
-// `jcc rel32; jmp short <site end>` or `jmp rel32`. A thread inside the site sees either head, and the tail it may
-// be executing never changes. kind: 0 jg, 1 jz, 2 jmp.
-void A64EmitX64::WriteSharedLinkHead(int kind, CodePtr site, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    const u64 site_addr = reinterpret_cast<u64>(site);
-    u64 head;
-    if (target_code_ptr && !BlockOfCode::InRel32Reach(reinterpret_cast<const u8*>(site) + 8, target_code_ptr)) {
-        target_code_ptr = nullptr;  // x86Sim: main region <-> overflow region beyond rel32: stays unlinked
-    }
-    if (!target_code_ptr) {
-        head = UnlinkedHead(target_desc);
-    } else {
-        u8 bytes[8];
-        std::memcpy(bytes, site, 8);
-        const size_t insn_len = kind == 2 ? 5 : 6;
-        const s64 rel = static_cast<s64>(reinterpret_cast<u64>(target_code_ptr)) - static_cast<s64>(site_addr + insn_len);
-        ASSERT(rel == static_cast<s32>(rel));
-        const s32 rel32 = static_cast<s32>(rel);
-        if (kind == 2) {
-            bytes[0] = 0xE9;
-            std::memcpy(bytes + 1, &rel32, 4);
-        } else {
-            bytes[0] = 0x0F;
-            bytes[1] = kind == 0 ? 0x8F : 0x84;
-            std::memcpy(bytes + 2, &rel32, 4);
-            bytes[6] = 0xEB;  // jmp short over the unlinked tail to the end of the site
-            bytes[7] = static_cast<u8>(SharedSiteSize(kind) - 8);
-        }
-        std::memcpy(&head, bytes, 8);
-    }
-    PatchCode(site, &head, kind == 2 ? 5 : 8);  // a jmp replaces 5 bytes, both heads have the same 3 after them
-}
-
-void A64EmitX64::EmitSharedPatchSite(int kind, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    const CodePtr site = code.getCurr();
-    if (patching) {
-        WriteSharedLinkHead(kind, site, target_desc, target_code_ptr);
+void A64EmitX64::ReserveCold() {
+    const u8* const at = code.getCurr<const u8*>();
+    if (cold_at && at >= cold_at && static_cast<size_t>(at - cold_at) < kColdReach && cold_at + kColdMin <= cold_end) {
         return;
     }
-    // always the 10-byte `mov rax, imm64` (48 B8 imm64): no instruction may start inside the 8-byte head
-    code.db(0x48);
-    code.db(0xB8);
-    code.dq(A64::LocationDescriptor{target_desc}.PC());
-    // x86Sim RAM 14: an unlinked site goes on through the fast dispatch probe (in the JIT, no Run() round trip) when
-    // the halt check has passed (JZ) or is not wanted (JMP). AOT image sites are no longer linked to live-translated
-    // code (that wrote into the shared image pages: ~1 GB of private copies per iPhone), so this is their common path.
-    // Load 1: the prelude's store-pc entries write rax (the head's PC) to the JIT state: sites are 16 / 15 bytes.
-    const void* unlinked = kind != 0 ? terminal_handler_store_pc_dispatch : terminal_handler_store_pc_return;
-    if (kind == 0) {
-        code.jg(unlinked);
-    } else if (kind == 1) {
-        code.jz(unlinked);
+    if (!cold_from || at < cold_from) {
+        cold_from = at;
+    }
+    // about a fourth of the code: small at first, for the small chunks of an image
+    const size_t size = std::clamp<size_t>(static_cast<size_t>(at - cold_from) / 4 & ~size_t(63), kColdAreaMin, kColdAreaMax);
+    code.align(64);
+    cold_at = code.getCurr<u8*>();
+    cold_end = cold_at + size;
+    code.SetCodePtr(cold_end);
+    if (cold_at >= static_cast<const u8*>(code.GetCodeBegin())) {  // (the overflow region is not saved)
+        cold_areas.emplace_back(static_cast<u32>(cold_at - static_cast<const u8*>(code.GetCodeBegin())), static_cast<u32>(size));
+    }
+}
+
+void A64EmitX64::EmitLink(int cc, const IR::LocationDescriptor& target, const void* unlinked) {
+    const auto kind = cc == kJmp ? PatchInformation::JMP : cc == kCall ? PatchInformation::CALL : PatchInformation::JCC;
+    const u8* const begin = code.getCurr<const u8*>();
+    AlignPatch(SiteSize(kind) - (cc == kJmp ? 5 : 4), cc == kJmp ? 5 : 4);
+    const u8* const site = code.getCurr<const u8*>();
+    const u64 pc = A64::LocationDescriptor{target}.PC();
+    const u8* const unit = reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(site) & ~uintptr_t(15));
+    u32 stub = 0;
+    if (ColdRoom(16) && static_cast<size_t>(unit - cold_at) / 16 < PatchTable::kMaxStub) {
+        const u8* const at = EmitCold(16, [&] {
+            code.db(0x48);
+            code.db(0xB8);
+            code.dq(pc);
+            code.jmp(unlinked, code.T_NEAR);
+        });
+        stub = static_cast<u32>((unit - at) / 16);
     } else {
-        code.jmp(unlinked);
+        late_ways_out.push_back({site, pc, unlinked});
     }
-    code.EnsurePatchLocationSize(site, SharedSiteSize(kind));
-    u64 head;
-    std::memcpy(&head, site, 8);
-    ASSERT(head == UnlinkedHead(target_desc));
-    if (target_code_ptr) {
-        WriteSharedLinkHead(kind, site, target_desc, target_code_ptr);
+    if (cc == kJmp) {
+        code.db(0xE9);
+    } else if (cc == kCall) {
+        code.db(0xE8);
+    } else {
+        code.db(0x0F);
+        code.db(0x80 | cc);
     }
+    code.dd(stub ? static_cast<u32>(WayOut(site, stub, target) - (site + SiteSize(kind))) : 0);
+    link_end = code.getCurr<const u8*>();
+    patch_information.Add(target, kind, site, stub);
+    last_jump = cc == kJmp ? Jump{begin, static_cast<u32>(link_end - begin), patch_information.Added(), emitting, target.Value()} : Jump{};
+    if (const auto linked = GetBasicBlock(target)) {
+        PatchLink(kind, site, stub, target, linked->entrypoint);
+    }
+}
+
+A64EmitX64::Jump A64EmitX64::TakeJump(u64 location) {
+    const Jump jump = std::exchange(last_jump, Jump{});
+    // (a block that sets FPCR ends in no link: `from` and `target` agree in the bits above the PC, which Link::From needs)
+    if (!aot_successors || !cold_on || !jump.begin || jump.target != location || code.getCurr<const u8*>() != link_end ||
+        A64::LocationDescriptor{IR::LocationDescriptor{jump.from}}.SetPC(0) != A64::LocationDescriptor{IR::LocationDescriptor{location}}.SetPC(0)) {
+        return {};
+    }
+    const auto from = block_descriptors.find(IR::LocationDescriptor{jump.from});
+    return from != block_descriptors.end() && from->second.persistable ? jump : Jump{};
+}
+
+// The block that took the jump's place has a host call: it is not saved, the one before it needs its jump. (A builder does not
+// run what it translates.)
+void A64EmitX64::KeepJump(const Jump& jump, const std::array<u8, 16>& bytes) {
+    std::memcpy(const_cast<u8*>(jump.begin), bytes.data(), jump.size);
+    const u64 at = static_cast<u64>(jump.begin - static_cast<const u8*>(code.GetCodeBegin()));
+    std::erase_if(reloc_entries, [&](const RelocEntry& r) { return r.offset >= at && r.offset < at + jump.size; });
+}
+
+// Behind the block: a site not linked yet still has rel32 0
+void A64EmitX64::EmitLateWaysOut() {
+    for (const LateWayOut& w : late_ways_out) {
+        u8* const rel = const_cast<u8*>(w.site) + (*w.site == 0x0F ? 2 : 1);
+        const s32 at = static_cast<s32>(code.getCurr<const u8*>() - (rel + 4));
+        code.db(0x48);
+        code.db(0xB8);
+        code.dq(w.pc);
+        code.jmp(w.unlinked, code.T_NEAR);
+        if (u32 now; std::memcpy(&now, rel, 4), now == 0) {
+            std::memcpy(rel, &at, 4);
+        }
+    }
+    late_ways_out.clear();
+}
+
+const u8* A64EmitX64::WayOut(const u8* site, u32 stub, const IR::LocationDescriptor& target_desc) {
+    if (stub) {
+        return reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(site) & ~uintptr_t(15)) - size_t(stub) * 16;
+    }
+    // behind the block: the first `mov rax, pc` of its target (a halted thread's comes after it)
+    std::array<u8, 10> way_out{0x48, 0xB8};
+    const u64 pc = A64::LocationDescriptor{target_desc}.PC();
+    std::memcpy(way_out.data() + 2, &pc, 8);
+    constexpr size_t kReach = 1 << 20;
+    const u8* const at = std::search(site, site + kReach, way_out.begin(), way_out.end());
+    ASSERT(at != site + kReach);
+    return at;
+}
+
+void A64EmitX64::PatchLink(PatchInformation::Kind kind, CodePtr location, u32 stub, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+    const u8* const site = static_cast<const u8*>(location);
+    const u8* const next = site + SiteSize(kind);
+    const u8* to = static_cast<const u8*>(target_code_ptr);
+    const bool link = to && BlockOfCode::InRel32Reach(site, to);  // (main region <-> overflow region: stays unlinked)
+    if (!link) {
+        to = WayOut(site, stub, target_desc);
+    } else if (kind == PatchInformation::CALL) {
+        to--;  // its kCallEntry
+    }
+    const s32 rel = static_cast<s32>(to - next);
+    if (kind != PatchInformation::JMP) {
+        PatchCode(next - 4, &rel, 4);
+        return;
+    }
+    std::array<u8, 5> bytes{0x66, 0x0F, 0x1F, 0x44, 0x00};  // a nop with the target's kCallEntry as its displacement
+    if (!link || to != next + 1) {
+        bytes[0] = 0xE9;
+        std::memcpy(bytes.data() + 1, &rel, 4);
+    }
+    PatchCode(site, bytes.data(), 5);
 }
 
 void A64EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
         target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
-    }
-    if (conf.shared_translations) {
-        return EmitSharedPatchSite(0, target_desc, target_code_ptr);
     }
     const CodePtr patch_location = code.getCurr();
     if (target_code_ptr) {
@@ -4434,9 +4589,6 @@ void A64EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr 
     if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
         target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
     }
-    if (conf.shared_translations) {
-        return EmitSharedPatchSite(1, target_desc, target_code_ptr);
-    }
     const CodePtr patch_location = code.getCurr();
     if (target_code_ptr) {
         code.jz(target_code_ptr);
@@ -4452,9 +4604,6 @@ void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr
     if (target_code_ptr && !BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr)) {
         target_code_ptr = nullptr;  // x86Sim: beyond rel32 (overflow region)
     }
-    if (conf.shared_translations) {
-        return EmitSharedPatchSite(2, target_desc, target_code_ptr);
-    }
     const CodePtr patch_location = code.getCurr();
     if (target_code_ptr) {
         code.jmp(target_code_ptr);
@@ -4469,11 +4618,6 @@ void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr
 // x86Sim: a return site, `jmp rel32` (EmitReturnSite)
 void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     EmitPatchRel32(0xE9, target_code_ptr && BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr) ? target_code_ptr : UnlinkedRsbTarget());
-}
-
-// x86Sim: a guest call, `call rel32` (EmitCallLink)
-void A64EmitX64::EmitPatchCall(CodePtr target_code_ptr) {
-    EmitPatchRel32(0xE8, target_code_ptr && BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr) ? static_cast<const u8*>(target_code_ptr) - 1 : terminal_handler_call_unlinked);
 }
 
 void A64EmitX64::EmitPatchRel32(u8 opcode, CodePtr target) {
