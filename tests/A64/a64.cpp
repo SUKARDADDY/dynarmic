@@ -2465,6 +2465,38 @@ TEST_CASE("A64: {S,U}MINP.B, {S,U}MAXP.B", "[a64]") {
     CHECK(jit.GetVector(9) == vectors[9]);
 }
 
+TEST_CASE("A64: UCVTF keeps every register", "[a64]") {
+    // The conversion needs a register of its own. With more and more values in registers it has to push one out, and that
+    // one was saved only where the number had its top bit set (x86sim/x86sim#868).
+    for (int live = 1; live <= 28; live++) {
+        for (const u64 number : {u64(12345), ~u64(0)}) {
+            CAPTURE(live, number);
+            A64TestEnv env;
+            A64::Jit jit{A64::UserConfig{&env}};
+            oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+            for (int i = 1; i <= live; i++) {
+                code.ADD(oaknut::XReg{i}, oaknut::XReg{i}, 1);
+            }
+            code.UCVTF(S0, X0);
+            for (int i = 1; i <= live; i++) {
+                code.ADD(oaknut::XReg{i}, oaknut::XReg{i}, oaknut::XReg{i});
+            }
+            jit.SetRegister(0, number);
+            for (int i = 1; i <= live; i++) {
+                jit.SetRegister(i, u64(i) << 32);
+            }
+            jit.SetPC(0);
+            env.ticks_left = env.code_mem.size();
+            jit.Run();
+            for (int i = 1; i <= live; i++) {
+                CAPTURE(i);
+                REQUIRE(jit.GetRegister(i) == ((u64(i) << 32) + 1) * 2);
+            }
+            REQUIRE(jit.GetVector(0) == Vector{number == 12345 ? 0x4640e400u : 0x5f800000u, 0});
+        }
+    }
+}
+
 TEST_CASE("A64: SQABS", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};
