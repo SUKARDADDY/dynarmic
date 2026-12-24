@@ -194,21 +194,14 @@ public:
     virtual ~EmitX64();
 
     /// Looks up an emitted host block in the cache.
-    /// x86Sim: registers a static AOT image block on its first lookup (callers hold the emitter lock).
+    /// (callers hold the emitter lock)
     std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor);
-    /// x86Sim: the AOT image has a block for descriptor (registered or not yet): no lock (the image is immutable)
-    bool InStaticImage(IR::LocationDescriptor descriptor) const {
-        if (!static_image.active) return false;
-        const size_t i = static_image.Index(descriptor.Value());
-        return i < static_image.n_blocks && !static_image.Dead(i);
-    }
-
     /// x86Sim: lock-free GetBasicBlock for the dispatcher hit path (shared translations: GetBasicBlock needs the
-    /// shared mutex, this does not). nullptr = not known here; the caller falls back to the locked path.
+    /// shared mutex, this does not): the AOT image's (immutable) index, then the live-translated blocks.
     CodePtr LookupEntrypoint(IR::LocationDescriptor descriptor) const {
         const u64 k = descriptor.Value();
-        if (const u32 i = sl_map.Lookup(k, static_image.blocks); i != StaticSlotMap::kNone) {
-            return static_image.code_begin + static_image.blocks[i].off;
+        if (const StaticImage::Block* const b = static_image.Find(k)) {
+            return static_image.code_begin + b->off;
         }
         return lf_map.Lookup(k);
     }
@@ -283,7 +276,7 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, JCC = 4 };
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, JCC = 4, CALL = 5 };
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -345,6 +338,7 @@ protected:
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJcc(const IR::LocationDescriptor&, CodePtr) {}  // x86Sim: A64 only (A64EmitX64::EmitCondBranch)
+    virtual void EmitPatchCall(CodePtr) {}  // x86Sim: A64 only (A64EmitX64::EmitCallLink)
 
     // State
     BlockOfCode& code;
@@ -386,50 +380,15 @@ protected:
         static Table* Alloc(size_t n);
         static void Insert(Table* t, u64 k, CodePtr c);
     } lf_map;
-    // x86Sim (Speed 15): registered AOT image blocks, in 8-byte slots (32-bit key fingerprint, image block index + 1,
-    // bit 31 = killed) instead of lf_map's 16-byte key/code entries: the full key is checked in the image's (shared,
-    // file-backed) block table. SpringBoard / Maps / Preferences register 430-620K image blocks (lf_map was 16 MB of
-    // anon in each). Same publication, growth and removal rules as lf_map; a killed slot keeps its chain.
-    struct StaticSlotMap {
-        static constexpr u32 kNone = ~u32{0};
-        struct Table {
-            u64 mask;
-            u64 pad;
-            std::atomic<u64> e[1];
-        };
-        std::atomic<Table*> table{nullptr};
-        size_t used = 0;
-        StaticSlotMap();
-        ~StaticSlotMap();
-        static size_t Hash(u64 k) { return (k * 0x9E3779B97F4A7C15ull) >> 24; }
-        static u64 Fp(u64 k) { return ((k * 0xC2B2AE3D27D4EB4Full) >> 32) << 32; }
-        template<typename B>
-        u32 Lookup(u64 k, const B* blocks) const {
-            const Table* t = table.load(std::memory_order_acquire);
-            const u64 fp = Fp(k);
-            for (size_t i = Hash(k) & t->mask;; i = (i + 1) & t->mask) {
-                const u64 e = t->e[i].load(std::memory_order_acquire);
-                if (e == 0) return kNone;
-                if ((e & ~u64{0xffffffff}) == fp && !(e & 0x80000000u)) {
-                    const u32 idx = static_cast<u32>(e & 0x7fffffff) - 1;
-                    if (blocks[idx].desc == k) return idx;
-                }
-            }
-        }
-        // idx < 2^31 - 1; descs: the image's block table as u64 words, a block's key at descs[idx * stride] (for growth)
-        void Set(u64 k, u32 idx, const u64* descs, size_t stride);
-        void Kill(u64 k, u32 idx);  // marks the slot of (k, idx) killed
-        void Clear();
-        size_t MemoryBytes() const { return (table.load()->mask + 1) * sizeof(u64); }
-        static Table* Alloc(size_t n);
-    } sl_map;
     PatchTable patch_information;
 
     // x86Sim (Speed 7): the AOT image's metadata as sorted arrays, in a file mapped shared by every process with the
     // same layout (or private arrays). Was copied into block_descriptors/lf_map/patch_information/block_ranges/
-    // fastmem for all ~1M blocks in every AOT process (~300 MB each). A block now goes into block_descriptors and
-    // lf_map on its first lookup; link sites and PC ranges are queried here. Image-internal sites are linked in the
-    // mapped code already. Invalidated blocks get a dead bit and are never registered from here again.
+    // fastmem for all ~1M blocks in every AOT process (~300 MB each). Blocks, link sites and PC ranges are queried
+    // here, and a process writes only a used bit per block: with 10M blocks an entry per used block in a map of the
+    // process's own (a binary search of the whole array, a lock and ~800 page faults of a growing table per launch)
+    // cost more than looking in the shared index each time. Image-internal sites are linked in the mapped code already.
+    // Invalidated blocks get a dead bit and are never found here again.
     struct StaticImage {
         struct Block {
             u64 desc;
@@ -447,6 +406,11 @@ protected:
         size_t n_blocks = 0;
         const Link* links = nullptr;  // sorted by target
         size_t n_links = 0;
+        // pages[i] ... pages[i + 1]: the blocks whose PC is in the i-th kPage bytes from first_pc on (null: search all)
+        static constexpr u64 kPage = 1024;
+        const u32* pages = nullptr;
+        size_t n_pages = 0;
+        u64 first_pc = 0;
         // x86Sim (RAM 2): one bit per image block, in fresh anonymous zero pages instead of a zero-filled vector.
         // assign() wrote every word (~0.5 MB per bitset per process for a 4.2M-block image, all private dirty);
         // here a page becomes resident only when a bit in it is set.
@@ -486,21 +450,29 @@ protected:
             u64 operator[](size_t i) const { return w[i]; }
         };
         ZeroBits dead;
-        ZeroBits live;  // registered in lf_map (static blocks never go into block_descriptors)
-        size_t registered = 0;
+        ZeroBits live;  // found by a lookup since the start (static blocks never go into block_descriptors)
         void* map = nullptr;
         size_t map_len = 0;
         std::vector<Block> own_blocks;
         std::vector<Link> own_links;
+        std::vector<u32> own_pages;
 
         static u64 Pc(u64 desc) { return desc & ((u64(1) << 56) - 1); }
         static bool BlockLess(const Block& a, const Block& b) { return Pc(a.desc) != Pc(b.desc) ? Pc(a.desc) < Pc(b.desc) : a.desc < b.desc; }
         // index of desc's block or n_blocks
         size_t Index(u64 desc) const;
-        bool Dead(size_t i) const { return (dead[i >> 6] >> (i & 63)) & 1; }
-        void Kill(size_t i) { dead[i >> 6] |= u64(1) << (i & 63); }
+        void MakePages();  // own_pages, for blocks whose PCs are not too far apart
+        bool Dead(size_t i) const { return (__atomic_load_n(&dead.w[i >> 6], __ATOMIC_ACQUIRE) >> (i & 63)) & 1; }
+        void Kill(size_t i) { __atomic_fetch_or(&dead.w[i >> 6], u64(1) << (i & 63), __ATOMIC_RELEASE); }
         bool Live(size_t i) const { return (live[i >> 6] >> (i & 63)) & 1; }
-        void SetLive(size_t i, bool v) { v ? live[i >> 6] |= u64(1) << (i & 63) : live[i >> 6] &= ~(u64(1) << (i & 63)); }
+        // desc's block unless it is dead, marked as used. Without the lock: everything but the two bits is immutable.
+        const Block* Find(u64 desc) const {
+            if (!active) return nullptr;
+            const size_t i = Index(desc);
+            if (i >= n_blocks || Dead(i)) return nullptr;
+            if (!Live(i)) __atomic_fetch_or(&live.w[i >> 6], u64(1) << (i & 63), __ATOMIC_RELAXED);
+            return &blocks[i];
+        }
         std::pair<const Link*, const Link*> Sites(u64 target) const;
         void Reset();
     } static_image;

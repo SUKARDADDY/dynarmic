@@ -25,6 +25,7 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include <immintrin.h>
 #include <algorithm>
+#include <numeric>
 #include <cstdio>
 #include <atomic>
 #include <cstdlib>
@@ -75,8 +76,9 @@ constexpr u64 kCachedBlockReach = 4096;
 constexpr u64 kCachedBlockLookBack = Optimization::kNzcvLookaheadReach;
 static_assert(Optimization::kNzcvLookaheadReach <= kCachedBlockReach);
 
-// x86Sim: a return push's patchable `lea rcx, [rip + rel32]` (PatchInformation::MOV_RCX; rel32 at +3)
-constexpr u64 kReturnSiteSize = 7;
+// x86Sim: a return site's `jmp rel32` (PatchInformation::MOV_RCX) and a guest call's `call rel32` (CALL): rel32 at +1.
+// Behind the return site of a direct call is the guest PC it calls.
+constexpr u64 kReturnSiteSize = 5;
 
 // x86Sim: a conditional link site, `jcc rel32`, and how far behind it its way out starts at most (EmitCondBranch: the
 // other way out is a flag store, a halt check and a link site at most)
@@ -175,7 +177,6 @@ void A64EmitX64::OnFastmemFault(u64 rip) {
                      (unsigned long long)rip, (unsigned long long)kCheckAfterFaults, (unsigned long long)A64::LocationDescriptor{IR::LocationDescriptor{*loc}}.PC());
     }
     InvalidateBasicBlocks({IR::LocationDescriptor{*loc}});
-    ForgetReturns({IR::LocationDescriptor{*loc}});
     if (shared_invalidate_gen) {
         ++*shared_invalidate_gen;
     }
@@ -194,37 +195,27 @@ std::optional<u64> A64EmitX64::BlockContaining(u64 rip) {
     return std::nullopt;
 }
 
-std::vector<A64EmitX64::StaticGroup> A64EmitX64::BuildStaticGroups() const {
-    std::vector<StaticGroup> groups(StaticGroupCount(), StaticGroup{~0u, 0});
-    for (size_t i = 0; i < static_image.n_blocks; i++) {
-        const auto& b = static_image.blocks[i];
-        auto& g = groups[i / kStaticGroup];
-        g.lo = std::min(g.lo, b.off);
-        g.hi = std::max(g.hi, static_cast<u32>(std::min<u64>(u64(b.off) + b.size, 0xFFFFFFFFu)));
-    }
-    return groups;
+// The image's blocks by the place of their code. Made with the index file: in the block table, which is in the order of
+// guest PCs, the blocks around a place are spread over their library's part of it (200 us to look through it for one
+// address, ~50 times in an app's launch).
+std::vector<u32> A64EmitX64::BlocksByCode() const {
+    std::vector<u32> v(static_image.n_blocks);
+    std::iota(v.begin(), v.end(), 0u);
+    std::sort(v.begin(), v.end(), [&](u32 a, u32 b) { return std::pair{static_image.blocks[a].off, a} < std::pair{static_image.blocks[b].off, b}; });
+    return v;
 }
 
-// Perf 1d: see static_groups. Same answer as a scan of every block in order (the first live block containing off,
-// in the blocks' order), so groups are visited in order too.
 std::optional<u64> A64EmitX64::StaticImageBlockAt(u64 off) {
-    const size_t n = static_image.n_blocks;
-    if (!static_groups) {
-        own_groups = BuildStaticGroups();
-        static_groups = own_groups.data();
+    if (!static_by_code) {
+        own_by_code = BlocksByCode();
+        static_by_code = own_by_code.data();
     }
-    for (size_t g = 0; g < StaticGroupCount(); g++) {
-        if (off < static_groups[g].lo || off >= static_groups[g].hi) {
-            continue;
-        }
-        for (size_t i = g * kStaticGroup; i < std::min(n, (g + 1) * kStaticGroup); i++) {
-            const auto& b = static_image.blocks[i];
-            if (off >= b.off && off < u64(b.off) + b.size && !static_image.Dead(i)) {
-                return b.desc;
-            }
-        }
+    const u32* const it = std::upper_bound(static_by_code, static_by_code + static_image.n_blocks, off, [&](u64 o, u32 i) { return o < static_image.blocks[i].off; });
+    if (it == static_by_code) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto& b = static_image.blocks[it[-1]];
+    return off < u64(b.off) + b.size && !static_image.Dead(it[-1]) ? std::optional<u64>{b.desc} : std::nullopt;
 }
 
 A64EmitX64::~A64EmitX64() = default;
@@ -613,7 +604,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     // Start emitting.
     // x86Sim Load 1: block entries 4-byte aligned (were 16). With the two guard int3s a block's tail padding averaged
     // ~10 bytes: ~10% of the AOT image, whose slab cannot hold the whole hot set, and of every hot code line.
-    code.align(4);
+    EmitCallEntry(4);
     const u8* const entrypoint = code.getCurr();
     if (g_bc_on && !ctx.IsSingleStep()) {
         if (!g_bc_counts) {
@@ -769,7 +760,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         host_zf_is_check_bit = false;
         host_cf_is_check_bit = false;
     }
+    rcx_is_return_site = in_call && prev_inst->GetOpcode() == IR::Opcode::A64PushReturn;
     EmitX64::EmitTerminal(block.TerminalRef(), ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    ASSERT(!in_call);
     block_sets_fpcr = true;
     host_flags_hold_nzcv = false;
     host_zf_is_check_bit = false;
@@ -813,7 +806,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         code.DisableWriting();
     };
 
-    code.align();
+    EmitCallEntry(16);
     const u8* const entrypoint = code.getCurr();
 
     constexpr u64 kIsaMask = 0x7ffffffffffff8ull;
@@ -1038,7 +1031,7 @@ constexpr u64 kWholeSlab = ~0ull;
 
 // The .idx beside a .map (PublishStaticIndex). Also part of both files' name: builds with the same layout share a name,
 // and an index in another format would be refused by every process and never replaced.
-constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '3'};
+constexpr char kIndexMagic[8] = {'A', '6', '4', 'I', 'D', 'X', '0', '5'};
 struct PersistHeader {
     char magic[8];
     u8 uuid[16];
@@ -1159,7 +1152,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     std::vector<PersistEntry> entries;
     entries.reserve(block_descriptors.size());
     std::vector<bool> in_persisted(code_size - base_off, false);
-    // Speed 7: registered static blocks live only in lf_map + the live bitset
+    // Speed 7: used static blocks are only in the live bitset
     std::vector<std::pair<IR::LocationDescriptor, BlockDescriptor>> all_blocks(block_descriptors.begin(), block_descriptors.end());
     for (size_t i = 0; static_image.active && i < static_image.n_blocks; i++) {
         if (static_image.Live(i) && !static_image.Dead(i)) {
@@ -1261,6 +1254,9 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
         const u64 off = static_cast<u64>(static_cast<const u8*>(e.entrypoint) - begin);
         const u64 sz = std::min(static_cast<u64>(e.size), code_size - off);
         std::memcpy(slab.data() + (off - base_off), begin + off, static_cast<size_t>(sz));
+        if (off > base_off) {
+            slab[off - base_off - 1] = kCallEntry;
+        }
     }
     if (atomic_patch_sites) {
         for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
@@ -1278,16 +1274,17 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             std::memcpy(slab.data() + (sa + 2 - begin_u - base_off), &rel, 4);
         }
     });
-    // x86Sim Speed 25: the return pushes' `lea rcx, [rip + rel32]` sites, saved in their unlinked form like the others:
-    // the target block may not be persisted at all (the slab is int3 filler there). The loader links them. The handler
-    // is in the prelude, at the same distance in every process.
+    // x86Sim Speed 25: the calls and return sites are saved in their unlinked form like the others: the target block may
+    // not be persisted at all (the slab is int3 filler there). The loader links them. The handlers are in the prelude, at
+    // the same distance in every process.
     for_each_site([&](u64, PatchInformation::Kind kind, CodePtr site) {
         const u64 sa = reinterpret_cast<u64>(site);
-        if (kind != PatchInformation::MOV_RCX || sa < begin_u + base_off || sa + kReturnSiteSize > end_u || !in_persisted[sa - begin_u - base_off]) {
+        const bool call = kind == PatchInformation::CALL;
+        if ((kind != PatchInformation::MOV_RCX && !call) || sa < begin_u + base_off || sa + kReturnSiteSize > end_u || !in_persisted[sa - begin_u - base_off]) {
             return;
         }
-        const s32 rel = static_cast<s32>(reinterpret_cast<s64>(UnlinkedRsbTarget()) - static_cast<s64>(sa + kReturnSiteSize));
-        std::memcpy(slab.data() + (sa + 3 - begin_u - base_off), &rel, 4);
+        const s32 rel = static_cast<s32>(reinterpret_cast<s64>(call ? terminal_handler_call_unlinked : UnlinkedRsbTarget()) - static_cast<s64>(sa + kReturnSiteSize));
+        std::memcpy(slab.data() + (sa + 1 - begin_u - base_off), &rel, 4);
     });
     std::vector<u8> pool(static_cast<size_t>(code.GetConstantPoolUsedBytes()));
     if (!pool.empty() && pool.size() <= code.GetConstantPoolTotalBytes()) {
@@ -1297,7 +1294,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     std::vector<LinkPersist> links;
     for_each_site([&](u64 target, PatchInformation::Kind kind, CodePtr site) {
         const u64 sa = reinterpret_cast<u64>(site);
-        if (sa < begin_u + base_off || sa + (kind == PatchInformation::MOV_RCX ? kReturnSiteSize : 8) > end_u || !in_persisted[sa - begin_u - base_off]) {
+        if (sa < begin_u + base_off || sa + (kind == PatchInformation::MOV_RCX || kind == PatchInformation::CALL ? kReturnSiteSize : 8) > end_u || !in_persisted[sa - begin_u - base_off]) {
             return;
         }
         LinkPersist l{};
@@ -1524,17 +1521,24 @@ namespace {
 // the file MAP_PRIVATE over their identical copy (a page written later becomes private again). Layout differences (the
 // FastDispatch mask of apps vs daemons, a table that missed its fixed address) just give another file or no sharing.
 // X86SIM_A64_PRELUDE_SHARE=0 turns it off.
-void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
+// [zero_lo, zero_hi): whole pages known to be untouched (the free end of the constant pool): not read, a hole in the file.
+void SharePrelude(const std::string& aot_path, u64 lo, u64 hi, u64 zero_lo, u64 zero_hi) {
     if (hi <= lo || (std::getenv("X86SIM_A64_PRELUDE_SHARE") && std::atoi(std::getenv("X86SIM_A64_PRELUDE_SHARE")) == 0)) {
         return;
     }
+    if (zero_lo < lo || zero_hi > hi || zero_lo > zero_hi) {
+        zero_lo = zero_hi = hi;
+    }
     const u64 len = hi - lo;
+    const std::array<std::pair<u64, u64>, 2> parts{{{0, zero_lo - lo}, {zero_hi - lo, len}}};  // offsets
     const u8* const p = reinterpret_cast<const u8*>(lo);
-    u64 h = 0xcbf29ce484222325ull;
-    for (u64 i = 0; i + 8 <= len; i += 8) {
-        u64 w;
-        std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0x100000001b3ull;
+    u64 h = (0xcbf29ce484222325ull ^ (zero_hi - zero_lo)) * 0x100000001b3ull;
+    for (const auto& [from, to] : parts) {
+        for (u64 i = from; i + 8 <= to; i += 8) {
+            u64 w;
+            std::memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0x100000001b3ull;
+        }
     }
     char hex[40];
     std::snprintf(hex, sizeof hex, ".prelude.%016llx", static_cast<unsigned long long>(h));
@@ -1546,16 +1550,16 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
         if (w < 0) {
             return;
         }
-        u64 done = 0;
-        while (done < len) {
-            const ssize_t n = write(w, p + done, len - done);
-            if (n <= 0) {
-                break;
+        bool ok = ftruncate(w, static_cast<off_t>(len)) == 0;
+        for (const auto& [from, to] : parts) {
+            for (u64 done = from; ok && done < to;) {
+                const ssize_t n = pwrite(w, p + done, to - done, static_cast<off_t>(done));
+                ok = n > 0;
+                done += static_cast<u64>(std::max<ssize_t>(n, 0));
             }
-            done += static_cast<u64>(n);
         }
         close(w);
-        if (done != len || (link(tmp.c_str(), file.c_str()) != 0 && errno != EEXIST)) {
+        if (!ok || (link(tmp.c_str(), file.c_str()) != 0 && errno != EEXIST)) {
             unlink(tmp.c_str());
             return;
         }
@@ -1569,7 +1573,10 @@ void SharePrelude(const std::string& aot_path, u64 lo, u64 hi) {
     bool same = fstat(fd, &st) == 0 && static_cast<u64>(st.st_size) == len;
     if (same) {
         void* chk = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-        same = chk != MAP_FAILED && std::memcmp(chk, p, len) == 0;
+        same = chk != MAP_FAILED;
+        for (const auto& [from, to] : parts) {
+            same = same && std::memcmp(static_cast<const u8*>(chk) + from, p + from, to - from) == 0;
+        }
         if (chk != MAP_FAILED) {
             munmap(chk, len);
         }
@@ -1772,6 +1779,11 @@ void* MapImageRange(const std::string& map_path, int mfd, u64 lo, u64 hi, off_t 
 
 size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
                                        u64 cache_lo, u64 cache_hi, bool shared_image) {
+    const auto share_prelude = [&](u64 end) {
+        const u64 pool = reinterpret_cast<u64>(code.GetConstantPoolData());
+        SharePrelude(path, reinterpret_cast<u64>(code.getCode()), end, (pool + code.GetConstantPoolUsedBytes() + 4095) & ~u64(4095),
+                     (pool + code.GetConstantPoolTotalBytes()) & ~u64(4095));
+    };
     int lock_fd = -1;
     SCOPE_EXIT {
         if (lock_fd >= 0) {
@@ -1942,7 +1954,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                      std::fread(pool_bytes.data(), 1, hdr.const_pool_used, f) == hdr.const_pool_used;
                 if (ok) {
                     code.EnableWriting();
-                    code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used));
+                    code.RestoreConstantPool(pool_bytes.data(), static_cast<size_t>(hdr.const_pool_used), false);
                     code.DisableWriting();
                 }
             }
@@ -1951,11 +1963,11 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
                 std::fclose(f);
                 patch_information.clear();
                 ClearFastDispatchTable();
-                SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+                share_prelude(floor_u);
                 return static_image.n_blocks;
             }
             static_image.Reset();
-            static_groups = nullptr;  // Perf 1d  // fall through to the full parse
+            static_by_code = nullptr;  // fall through to the full parse
             fastmem_patch_info.clear();
         }
         std::fseek(f, data_off, SEEK_SET);
@@ -2156,15 +2168,15 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         // image: every return in image code reached its return site through the dispatcher (cold Settings: tens of
         // millions of C++ lookups; since Perf 1b through the fast dispatch handler's table probe).
         for (const auto& l : links) {
-            const u64 len = l.kind == PatchInformation::MOV_RCX ? kReturnSiteSize : 8;
-            if (static_cast<u64>(l.site_off) + len <= hdr.code_size && l.kind <= PatchInformation::JCC) {
+            const u64 len = l.kind == PatchInformation::MOV_RCX || l.kind == PatchInformation::CALL ? kReturnSiteSize : 8;
+            if (static_cast<u64>(l.site_off) + len <= hdr.code_size && l.kind <= PatchInformation::CALL) {
                 sl.push_back({l.target, l.site_off, l.kind});
             }
         }
         std::stable_sort(sl.begin(), sl.end(), [](const auto& a, const auto& b) { return a.target < b.target; });
         std::sort(static_fm.begin(), static_fm.end(), [](const auto& a, const auto& b) { return a.off < b.off; });
         static_image.Reset();
-        static_groups = nullptr;  // Perf 1d
+        static_by_code = nullptr;
         static_image.code_begin = begin;
         static_image.own_blocks = std::move(sb);
         static_image.own_links = std::move(sl);
@@ -2231,7 +2243,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         patch_information.clear();
     }
     for (const auto& l : (lazy ? decltype(links){} : links)) {
-        if (static_cast<u64>(l.site_off) + 10 > hdr.code_size || l.kind > PatchInformation::JCC) {
+        if (static_cast<u64>(l.site_off) + 10 > hdr.code_size || l.kind > PatchInformation::CALL) {
             continue;
         }
         CodePtr site = begin + l.site_off;
@@ -2320,7 +2332,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
     }
     ClearFastDispatchTable();
     if (!map_path.empty()) {
-        SharePrelude(path, reinterpret_cast<u64>(code.getCode()), floor_u);
+        share_prelude(floor_u);
     }
     return loaded;
 }
@@ -2330,6 +2342,8 @@ struct IndexHeader {
     char magic[8];
     u64 n_blocks, n_links, n_fm, n_cbs;
     u64 complete;  // Speed 10: every fastmem site is in the static table (MapStaticIndex may skip the image parse)
+    u64 n_pages, first_pc;  // StaticImage::pages (n_pages + 1 entries, none without pages)
+    size_t PageEntries() const { return n_pages ? static_cast<size_t>(n_pages) + 1 : 0; }
 };
 }  // namespace
 
@@ -2340,8 +2354,10 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     static_image.live.assign((static_image.n_blocks + 63) / 64, 0);
     static_image.active = true;
     const u8* begin = static_image.code_begin;
-    own_groups = BuildStaticGroups();
-    static_groups = own_groups.data();
+    own_by_code = BlocksByCode();
+    static_by_code = own_by_code.data();
+    static_image.MakePages();
+    const auto& pages = static_image.own_pages;
     IndexHeader h{};
     std::memcpy(h.magic, kIndexMagic, 8);
     h.n_blocks = static_image.n_blocks;
@@ -2349,15 +2365,18 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
     h.n_fm = fm.size();
     h.n_cbs = cbs.size();
     h.complete = complete;
+    h.n_pages = static_image.n_pages;
+    h.first_pc = static_image.first_pc;
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + cbs.size() * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry),
-                 len = o_groups + own_groups.size() * sizeof(StaticGroup);
+                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_by_code = o_fm + fm.size() * sizeof(FastmemTable::StaticEntry),
+                 o_pages = o_by_code + h.n_blocks * sizeof(u32), len = o_pages + pages.size() * sizeof(u32);
     const auto same = [&](const u8* m) {
         return std::memcmp(m, &h, sizeof h) == 0 && std::memcmp(m + o_cbs, cbs.data(), cbs.size() * 8) == 0 &&
                std::memcmp(m + o_blocks, static_image.blocks, h.n_blocks * sizeof(StaticImage::Block)) == 0 &&
                std::memcmp(m + o_links, static_image.links, h.n_links * sizeof(StaticImage::Link)) == 0 &&
                std::memcmp(m + o_fm, fm.data(), fm.size() * sizeof(FastmemTable::StaticEntry)) == 0 &&
-               std::memcmp(m + o_groups, own_groups.data(), own_groups.size() * sizeof(StaticGroup)) == 0;
+               std::memcmp(m + o_by_code, own_by_code.data(), h.n_blocks * sizeof(u32)) == 0 &&
+               std::memcmp(m + o_pages, pages.data(), pages.size() * sizeof(u32)) == 0;
     };
     int fd = open(idx_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0 && (personality(0xffffffff) & ADDR_NO_RANDOMIZE)) {
@@ -2370,7 +2389,8 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
                 ok = ok && std::fwrite(static_image.blocks, sizeof(StaticImage::Block), h.n_blocks, w) == h.n_blocks;
                 ok = ok && std::fwrite(static_image.links, sizeof(StaticImage::Link), h.n_links, w) == h.n_links;
                 ok = ok && std::fwrite(fm.data(), sizeof(FastmemTable::StaticEntry), fm.size(), w) == fm.size();
-                ok = ok && std::fwrite(own_groups.data(), sizeof(StaticGroup), own_groups.size(), w) == own_groups.size();
+                ok = ok && std::fwrite(own_by_code.data(), sizeof(u32), h.n_blocks, w) == h.n_blocks;
+                ok = ok && std::fwrite(pages.data(), sizeof(u32), pages.size(), w) == pages.size();
                 const bool flushed = std::fflush(w) == 0;
                 const bool closed = std::fclose(w) == 0;
                 if (ok && flushed && closed) {
@@ -2422,8 +2442,10 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
         std::vector<StaticImage::Block>().swap(static_image.own_blocks);
         std::vector<StaticImage::Link>().swap(static_image.own_links);
         std::vector<FastmemTable::StaticEntry>().swap(static_fm_own);
-        static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
-        std::vector<StaticGroup>().swap(own_groups);
+        static_by_code = reinterpret_cast<const u32*>(mb + o_by_code);
+        std::vector<u32>().swap(own_by_code);
+        static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + o_pages) : nullptr;
+        std::vector<u32>().swap(static_image.own_pages);
         fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), std::move(cbs));
     } else {
         static_fm_own = std::move(fm);
@@ -2444,8 +2466,8 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     bool ok = fstat(fd, &st) == 0 && pread(fd, &h, sizeof h, 0) == static_cast<ssize_t>(sizeof h) &&
               std::memcmp(h.magic, kIndexMagic, 8) == 0 && h.complete == 1;
     const size_t o_cbs = sizeof h, o_blocks = o_cbs + h.n_cbs * 8, o_links = o_blocks + h.n_blocks * sizeof(StaticImage::Block),
-                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_groups = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry),
-                 len = o_groups + (h.n_blocks + kStaticGroup - 1) / kStaticGroup * sizeof(StaticGroup);
+                 o_fm = o_links + h.n_links * sizeof(StaticImage::Link), o_by_code = o_fm + h.n_fm * sizeof(FastmemTable::StaticEntry),
+                 o_pages = o_by_code + h.n_blocks * sizeof(u32), len = o_pages + h.PageEntries() * sizeof(u32);
     ok = ok && static_cast<size_t>(st.st_size) == len;
     void* m = ok ? mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -2455,7 +2477,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     ImageDontDump(m, len);
     const u8* mb = static_cast<const u8*>(m);
     static_image.Reset();
-    static_groups = reinterpret_cast<const StaticGroup*>(mb + o_groups);
+    static_by_code = reinterpret_cast<const u32*>(mb + o_by_code);
     static_image.code_begin = begin;
     static_image.map = m;
     static_image.map_len = len;
@@ -2463,6 +2485,9 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.n_blocks = h.n_blocks;
     static_image.links = reinterpret_cast<const StaticImage::Link*>(mb + o_links);
     static_image.n_links = h.n_links;
+    static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + o_pages) : nullptr;
+    static_image.n_pages = h.n_pages;
+    static_image.first_pc = h.first_pc;
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);
     static_image.live.assign((h.n_blocks + 63) / 64, 0);
     static_image.active = true;
@@ -2475,15 +2500,19 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
 std::string A64EmitX64::MemoryReport() const {
     const auto mb = [](double b) { return b / 1048576.0; };
     char buf[512];
+    size_t used = 0;
+    for (size_t w = 0; static_image.active && w < static_image.live.size(); w++) {
+        used += static_cast<size_t>(__builtin_popcountll(static_image.live[w]));
+    }
     std::snprintf(buf, sizeof buf,
                   "block_descriptors %.1f (%zu) patch_information %.1f (%zu) block_ranges %.1f fastmem %.1f (%zu) "
-                  "relocs %.1f lf_map %.1f sl_map %.1f static %zu blocks (%zu registered, %zu dead bits) %zu links %zu fm %s",
+                  "relocs %.1f lf_map %.1f static %zu blocks (%zu used, %zu dead bits) %zu links %zu fm %s",
                   mb(block_descriptors.bucket_count() * (sizeof(IR::LocationDescriptor) + sizeof(BlockDescriptor) + 8)), block_descriptors.size(),
                   mb(patch_information.MemoryBytes()), patch_information.size(),
                   mb(block_ranges.MemoryBytes()),
                   mb(fastmem_patch_info.MemoryBytes()), fastmem_patch_info.size(),
-                  mb(reloc_entries.capacity() * sizeof(RelocEntry)), mb(lf_map.MemoryBytes()), mb(sl_map.MemoryBytes()),
-                  static_image.n_blocks, static_image.registered, static_image.dead.size() * 64, static_image.n_links,
+                  mb(reloc_entries.capacity() * sizeof(RelocEntry)), mb(lf_map.MemoryBytes()),
+                  static_image.n_blocks, used, static_image.dead.size() * 64, static_image.n_links,
                   fastmem_patch_info.static_size(), static_image.map ? "mapped" : (static_image.active ? "private" : "off"));
     // x86Sim RAM 3: fastmem faults (unchecked accesses with a tagged / out-of-range address, read-only pages)
     std::string r = buf;
@@ -2527,25 +2556,6 @@ void A64EmitX64::AddThread(A64JitState* s) {
 void A64EmitX64::RemoveThread(A64JitState* s) {
     std::unique_lock lock{shared_mutex};
     threads.erase(std::remove(threads.begin(), threads.end(), s), threads.end());
-}
-
-// The blocks were unlinked (pushes from here on get the dispatch handler): take them out of the pairs already stored. A
-// pair being pushed meanwhile only loses its prediction.
-void A64EmitX64::ForgetReturns(const tsl::robin_set<IR::LocationDescriptor>& locations) {
-    u64 lo = ~u64(0), hi = 0;
-    for (const auto& l : locations) {
-        const u64 pc = A64::LocationDescriptor{l}.PC();
-        lo = std::min(lo, pc);
-        hi = std::max(hi, pc);
-    }
-    for (A64JitState* s : threads) {
-        for (size_t i = 0; i < A64JitState::RSBSize; i += 2) {
-            const u64 pc = __atomic_load_n(&s->rsb_codeptrs[i], __ATOMIC_RELAXED);
-            if (pc - lo <= hi - lo && locations.count(A64::LocationDescriptor{pc, FP::FPCR{}})) {
-                __atomic_store_n(&s->rsb_codeptrs[i + 1], reinterpret_cast<u64>(ReturnMiss()), __ATOMIC_RELAXED);
-            }
-        }
-    }
 }
 
 size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
@@ -2629,7 +2639,7 @@ size_t A64EmitX64::DropLiveTranslations(const std::vector<CodePtr>& pinned) {
     return released;
 }
 
-bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges) {
+bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges, bool function_entry) {
     auto locations = block_ranges.InvalidateRanges(ranges);
     if (static_image.active) {
         // static blocks keep no guest length either: any whose start is within kCachedBlockReach before the range or
@@ -2639,8 +2649,8 @@ bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
             if (last < first) {
                 continue;
             }
-            const u64 lo = first >= kCachedBlockReach - 1 ? first - (kCachedBlockReach - 1) : 0;
-            const u64 hi = last + std::min(~last, kCachedBlockLookBack);
+            const u64 lo = function_entry ? first : first >= kCachedBlockReach - 1 ? first - (kCachedBlockReach - 1) : 0;
+            const u64 hi = function_entry ? last : last + std::min(~last, kCachedBlockLookBack);
             const StaticImage::Block key{lo, 0, 0};
             for (const auto* b = std::lower_bound(static_image.blocks, static_image.blocks + static_image.n_blocks, key, StaticImage::BlockLess);
                  b != static_image.blocks + static_image.n_blocks && StaticImage::Pc(b->desc) <= hi; b++) {
@@ -2665,7 +2675,6 @@ bool A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
         return false;
     }
     InvalidateBasicBlocks(locations);
-    ForgetReturns(locations);
     return true;
 }
 
@@ -3206,8 +3215,26 @@ void A64EmitX64::GenTerminalHandlers() {
     terminal_handler_store_pc_return = code.getCurr<const void*>();
     code.mov(qword[r15 + JSO(pc)], rax);
     code.jmp(code.GetReturnFromRunCodeAddress());
+    terminal_handler_call_halted = code.getCurr<const void*>();
+    code.mov(rax, qword[rcx + kReturnSiteSize]);
+    code.mov(qword[r15 + JSO(pc)], rax);
+    code.jmp(code.GetForceReturnFromRunCodeAddress());
+    terminal_handler_call_unlinked = code.getCurr<const void*>();
+    code.pop(rcx);
+    code.mov(rax, qword[rcx + kReturnSiteSize]);
+    Xbyak::Label store_pc_dispatch, returned;
+    code.jmp(store_pc_dispatch);
+    terminal_handler_call_dispatch = code.getCurr<const void*>();
+    code.pop(rcx);
+    code.jmp(store_pc_dispatch);
+    terminal_handler_return_miss = code.getCurr<const void*>();
+    code.lea(rax, ptr[rip + returned]);
+    code.push(rax);
+    code.ret();
+    code.L(returned);
     terminal_handler_pop_rsb_hint = code.getCurr<const void*>();
     LoadGuestX(rax, 30);
+    code.L(store_pc_dispatch);
     terminal_handler_store_pc_dispatch = code.getCurr<const void*>();
     code.mov(qword[r15 + JSO(pc)], rax);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch) && terminal_handler_fast_dispatch_hint) {
@@ -3235,7 +3262,8 @@ void A64EmitX64::EmitPushRSB(EmitContext&, IR::Inst*) {
 }
 
 bool A64EmitX64::UsesReturnTable(IR::LocationDescriptor location, bool is_single_step) const {
-    return conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step && !conf.enable_cycle_counting &&
+    return conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
+           InlineFastDispatch() && !is_single_step && !conf.enable_cycle_counting &&
            !conf.very_verbose_debugging_output && (A64::LocationDescriptor{location}.FPCR().Value() & A64::LocationDescriptor::fpcr_mask) == 0;
 }
 
@@ -3244,31 +3272,73 @@ void A64EmitX64::EmitA64PushReturn(A64EmitContext& ctx, IR::Inst* inst) {
     if (!UsesReturnTable(ctx.block.Location(), ctx.IsSingleStep())) {
         return;
     }
-    const IR::LocationDescriptor target{args[0].GetImmediateU64()};
+    return_location = IR::LocationDescriptor{args[0].GetImmediateU64()};
     ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
     const Xbyak::Reg64 pair = ctx.reg_alloc.UseScratchGpr(args[1]);
     const Xbyak::Reg64 pc = lr_is_pc && PinnedHost(30) ? *PinnedHost(30) : ctx.reg_alloc.ScratchGpr();
     if (lr_is_pc && !PinnedHost(30)) {
-        code.mov(pc, A64::LocationDescriptor{target}.PC());
+        code.mov(pc, A64::LocationDescriptor{return_location}.PC());
         StoreGuestX(30, pc);
     } else if (!lr_is_pc) {
-        code.mov(pc, A64::LocationDescriptor{target}.PC());
+        code.mov(pc, A64::LocationDescriptor{return_location}.PC());
     }
     code.and_(pair.cvt32(), A64JitState::RSBMask);
     code.mov(qword[r15 + pair + JSO(rsb_codeptrs)], pc);
-    AlignPatch(3, 4);
-    const auto block = GetBasicBlock(target);
-    patch_information.Add(target, PatchInformation::MOV_RCX, code.getCurr());
-    EmitPatchMovRcx(block ? block->entrypoint : nullptr);
+    return_site.clear();
+    code.lea(rcx, ptr[rip + return_site]);
     code.mov(qword[r15 + pair + JSO(rsb_codeptrs) + 8], rcx);
+    in_call = true;
 }
 
+// Not at the start of a cache line: a call would fetch the line before it for the one byte.
+void A64EmitX64::EmitCallEntry(size_t align) {
+    uintptr_t at;
+    do {
+        code.int3();
+        at = reinterpret_cast<uintptr_t>(code.getCurr());
+    } while (at % align != 0 || at % 64 == 0);
+    *(code.getCurr<u8*>() - 1) = kCallEntry;
+}
+
+// The link to the block after the call, right behind the `call`. The guest PC of a return that gets here is X30, so it is
+// the dispatch to X30 while that block is not linked.
+void A64EmitX64::EmitReturnSite() {
+    in_call = false;
+    code.L(return_site);
+    const auto block = GetBasicBlock(return_location);
+    patch_information.Add(return_location, PatchInformation::MOV_RCX, code.getCurr());
+    EmitPatchMovRcx(block ? block->entrypoint : nullptr);
+}
+
+void A64EmitX64::EmitCallLink(const IR::LocationDescriptor& target, bool check_halt) {
+    if (check_halt) {
+        if (!rcx_is_return_site) {
+            code.lea(rcx, ptr[rip + return_site]);
+        }
+        code.cmp(dword[r15 + JSO(halt_reason)], 0);
+        code.jne(terminal_handler_call_halted);
+    }
+    // the rel32 of the call and the one of the jmp behind it (AlignPatch)
+    const size_t at = reinterpret_cast<uintptr_t>(code.getCurr()) & 15;
+    if (at >= 7 && at <= 9) {
+        code.nop(10 - at);
+    } else if (at >= 12 && at <= 14) {
+        code.nop(15 - at);
+    }
+    const auto block = GetBasicBlock(target);
+    patch_information.Add(target, PatchInformation::CALL, code.getCurr());
+    EmitPatchCall(block ? block->entrypoint : nullptr);
+    EmitReturnSite();
+    code.dq(A64::LocationDescriptor{target}.PC());
+}
+
+// `push; ret` in place of a jump: the host predicts it with the return stack that the guest's call filled (see kCallEntry)
 void A64EmitX64::EmitReturn(const Xbyak::Reg64& pc, const Xbyak::Reg64& sp) {
-    // every return site has its own indirect jump (Perf 7: the host predicts by the jump's address)
     code.and_(sp.cvt32(), A64JitState::RSBMask);
     code.cmp(pc, qword[r15 + sp + JSO(rsb_codeptrs)]);
-    code.jne(terminal_handler_pop_rsb_hint);  // stores the PC (X30) itself
-    code.jmp(qword[r15 + sp + JSO(rsb_codeptrs) + 8]);
+    code.jne(terminal_handler_return_miss);  // stores the PC (X30) itself
+    code.push(qword[r15 + sp + JSO(rsb_codeptrs) + 8]);
+    code.ret();
 }
 
 void A64EmitX64::EmitA64PopReturn(A64EmitContext& ctx, IR::Inst* inst) {
@@ -3300,7 +3370,7 @@ CodePtr A64EmitX64::EmitInterpStub(const void* fn) {
     SCOPE_EXIT {
         code.DisableWriting();
     };
-    code.align();
+    EmitCallEntry(16);
     const CodePtr entry = code.getCurr<CodePtr>();
     EmitPinnedStore();
     code.mov(rax, reinterpret_cast<u64>(fn));
@@ -3963,6 +4033,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+    if (in_call) {  // (halt checks: see below)
+        EmitCallLink(terminal.next, conf.halt_check_all_links || A64::LocationDescriptor{terminal.next}.PC() <= A64::LocationDescriptor{initial_location}.PC());
+        return;
+    }
     // x86Sim Perf 9: a forward link (target above this block's start) skips the halt check. Any cycle of direct
     // links has a link whose target is at or below its block's start, and that one still checks, so a thread in a
     // loop still sees HaltExecution (indirect branches never checked). X86SIM_A64_HALT_ALL=1 via conf: every link.
@@ -4087,6 +4161,18 @@ void A64EmitX64::EmitInlineFastDispatch(IR::LocationDescriptor location, bool in
     code.movdqa(xmm0, xword[rcx + rdx * 4]);
     code.movq(rcx, xmm0);
     code.cmp(rcx, key);
+    if (in_call) {
+        Xbyak::Label miss;
+        code.jne(miss);
+        code.pextrq(rcx, xmm0, 1);
+        code.dec(rcx);  // to its kCallEntry
+        AlignPatch(3, 4);
+        code.call(rcx);
+        EmitReturnSite();
+        code.L(miss);
+        code.call(terminal_handler_call_dispatch);
+        return;
+    }
     code.jne(terminal_handler_store_pc_dispatch);
     code.pextrq(rcx, xmm0, 1);
     code.jmp(rcx);
@@ -4191,10 +4277,15 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescr
     Xbyak::Label fail;
     if (stub_pc >= 0) {
         const Xbyak::Reg64 pc{std::exchange(stub_pc, -1)};
+        const bool call = in_call;
         code.jne(fail);
         EmitTerminal(terminal.then_, initial_location, is_single_step);
         code.L(fail);
         code.mov(rax, pc);
+        if (call) {
+            code.call(terminal_handler_call_dispatch);
+            return;
+        }
         code.jmp(is_single_step ? terminal_handler_store_pc_return : terminal_handler_store_pc_dispatch);
         return;
     }
@@ -4375,20 +4466,24 @@ void A64EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr
     code.EnsurePatchLocationSize(patch_location, 22);
 }
 
-// x86Sim: the code pointer a call pushes: `lea rcx, [rip + rel32]`, its rel32 patched (EmitA64PushReturn)
+// x86Sim: a return site, `jmp rel32` (EmitReturnSite)
 void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
+    EmitPatchRel32(0xE9, target_code_ptr && BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr) ? target_code_ptr : UnlinkedRsbTarget());
+}
+
+// x86Sim: a guest call, `call rel32` (EmitCallLink)
+void A64EmitX64::EmitPatchCall(CodePtr target_code_ptr) {
+    EmitPatchRel32(0xE8, target_code_ptr && BlockOfCode::InRel32Reach(code.getCurr(), target_code_ptr) ? static_cast<const u8*>(target_code_ptr) - 1 : terminal_handler_call_unlinked);
+}
+
+void A64EmitX64::EmitPatchRel32(u8 opcode, CodePtr target) {
     const u8* const site = code.getCurr<const u8*>();
-    if (!target_code_ptr || !BlockOfCode::InRel32Reach(site, target_code_ptr)) {
-        target_code_ptr = UnlinkedRsbTarget();
-    }
-    const s32 rel = static_cast<s32>(static_cast<const u8*>(target_code_ptr) - (site + kReturnSiteSize));
+    const s32 rel = static_cast<s32>(static_cast<const u8*>(target) - (site + kReturnSiteSize));
     if (patching) {
-        PatchCode(site + 3, &rel, 4);
+        PatchCode(site + 1, &rel, 4);
         return;
     }
-    code.db(0x48);
-    code.db(0x8D);
-    code.db(0x0D);
+    code.db(opcode);
     code.dd(static_cast<u32>(rel));
 }
 

@@ -66,11 +66,11 @@ struct A64JitState {
     std::array<u8, kR15Bias - 1> exclusive_state_pad{};
     u8 exclusive_state_unbiased = 0xFF;
 
-    // x86Sim: return prediction. A call stores {return PC, code of the block there} in the pair its SP selects; a return
-    // looks in the pair of its own SP (functions return with the SP they were called with) and jumps when that PC is
-    // X30. It replaced a 32-entry ring: no index to load, wrap and store, and a longjmp or a stack switch leaves nothing
-    // out of step. Only blocks with FPCR 0 use it, so the PC is the whole location. A pair without a prediction holds
-    // the handler that dispatches to X30: jumping to it is right whatever its PC is.
+    // x86Sim: return prediction. A call stores {return PC, its return site} in the pair its SP selects; a return looks in
+    // the pair of its own SP (functions return with the SP they were called with) and goes to that site when the PC is
+    // X30 (A64EmitX64::EmitReturn, EmitReturnSite). It replaced a 32-entry ring: no index to load, wrap and store, and a
+    // longjmp or a stack switch leaves nothing out of step. Only blocks with FPCR 0 use it, so the PC is the whole
+    // location. A pair without a prediction holds the handler that dispatches to X30, right whatever its PC is.
     static constexpr size_t RSBSize = 512;  // u64s: 256 pairs (4 KB of stack). MUST be a power of 2.
     static constexpr u32 RSBMask = (RSBSize / 2 - 1) * 16;  // SP -> byte offset of its pair
     u32 rsb_ptr = 0;  // unused: the lab's score finds the table by this name
@@ -112,10 +112,10 @@ struct A64JitState {
     // shared by two threads, and without the lock one thread's STXR could compare against the other's LDXR value)
     alignas(16) std::uint64_t own_excl_value[2]{};
     std::uint64_t own_excl_address = 0;
-    // x86Sim Speed 25: return prediction under shared translations. An invalidation takes the blocks it drops out of every
-    // thread's pairs (A64EmitX64::ForgetReturns) and bumps the shared invalidate_gen (*invalidate_gen_ptr). A push that
-    // was between reading its code pointer and storing it can still leave one old pointer: a thread whose rsb_gen
-    // differs drops all its pairs where arm64 makes it see new code (svc, Run; ISB: the dispatcher's lookup).
+    // x86Sim Speed 25: return prediction under shared translations. A return site is a link, so an invalidated block is
+    // unlinked from it. ClearCache forgets the links: it drops every thread's pairs and bumps the shared invalidate_gen
+    // (*invalidate_gen_ptr). A call that runs meanwhile can still leave one old site: a thread whose rsb_gen differs
+    // drops all its pairs where arm64 makes it see new code (svc, Run; ISB: the dispatcher's lookup).
     const volatile std::uint64_t* invalidate_gen_ptr = nullptr;
     std::uint64_t rsb_gen = 0;
     // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe

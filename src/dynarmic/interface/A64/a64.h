@@ -153,6 +153,14 @@ public:
     void InvalidateCacheRange(std::uint64_t start_address, std::size_t length);
 
     /**
+     * x86Sim: the same for code replaced at the entry of a function (length: up to its last new instruction). The
+     * instruction before it must not run into it, and the new code must not read the flags. Blocks of a cached image
+     * keep no length, so InvalidateCacheRange also drops all that start up to 4 KB before the range; here only those
+     * that start in it.
+     */
+    void InvalidateFunctionEntry(std::uint64_t start_address, std::size_t length);
+
+    /**
      * Reset CPU state to state at startup. Does not clear code cache.
      * Cannot be called from a callback.
      */
