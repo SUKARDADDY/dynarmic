@@ -87,18 +87,22 @@ void RegisterHandler() {
 }
 
 SigHandler::SigHandler() {
-    const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
+    // x86Sim: a signal stack the thread already has stays. Darling keeps its state for signals right below its own
+    // (darling-xnu sigexc.c), and took ours for that one: raise() and abort() on the main thread died with SIGSEGV.
+    stack_t signal_stack{};
+    if (sigaltstack(nullptr, &signal_stack) != 0 || (signal_stack.ss_flags & SS_DISABLE)) {
+        const size_t signal_stack_size = std::max<size_t>(SIGSTKSZ, 2 * 1024 * 1024);
 
-    signal_stack_memory = std::malloc(signal_stack_size);
+        signal_stack_memory = std::malloc(signal_stack_size);
 
-    stack_t signal_stack;
-    signal_stack.ss_sp = signal_stack_memory;
-    signal_stack.ss_size = signal_stack_size;
-    signal_stack.ss_flags = 0;
-    if (sigaltstack(&signal_stack, nullptr) != 0) {
-        fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
-        supports_fast_mem = false;
-        return;
+        signal_stack.ss_sp = signal_stack_memory;
+        signal_stack.ss_size = signal_stack_size;
+        signal_stack.ss_flags = 0;
+        if (sigaltstack(&signal_stack, nullptr) != 0) {
+            fmt::print(stderr, "dynarmic: POSIX SigHandler: init failure at sigaltstack\n");
+            supports_fast_mem = false;
+            return;
+        }
     }
 
     struct sigaction sa;
