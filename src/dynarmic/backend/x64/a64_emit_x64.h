@@ -110,6 +110,9 @@ public:
     /// released.
     size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
 
+    /// x86Sim: every link to its unlinked form, before a ClearCache while threads run translated code
+    void UnlinkAll();
+
     // x86sim: true when any translated (or static-image) block was found in the ranges
     bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
 
@@ -224,6 +227,7 @@ protected:
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_call_stack_miss = nullptr;
+    const void* terminal_handler_br_check = nullptr;
     const void* terminal_handler_call_check = nullptr;
     std::optional<u64> x30_stored;  // the constant the block being emitted stored to x30 last
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -243,6 +247,8 @@ protected:
     static std::pair<const u8*, const u8*> ColdCode(const u8* link_stub);
     void EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step);
     void EmitCallReturnSite(IR::LocationDescriptor next);
+    void EmitNoRoom(std::shared_ptr<Xbyak::Label> full, std::shared_ptr<Xbyak::Label> go_on, std::optional<IR::LocationDescriptor> target);
+    bool IsForward(const IR::Term::LinkBlock& link, IR::LocationDescriptor from) const;
     static constexpr int kJmp = -1, kCall = -2;
     void EmitRel32Link(int op, IR::LocationDescriptor target);  // op: kJmp, kCall or the condition code of a jcc
     void EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step);
@@ -251,7 +257,8 @@ protected:
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
     void FindUnreadFlags(A64EmitContext& ctx);
-    bool FlagsUnreadAfter(const IR::Terminal& terminal, bool is_call, bool frame_restored);
+    bool FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored);
+    bool FlagsReadAt(u64 pc);
     bool FlagsUnreadAt(u64 pc, int budget, int depth);
     std::vector<std::pair<u64, u64>> flag_lookahead;  // guest code FlagsUnreadAt relied on, for invalidation
 #define OPCODE(...)

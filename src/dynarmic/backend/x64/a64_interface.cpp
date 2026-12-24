@@ -378,6 +378,7 @@ public:
             // every thread for seconds and surfaces as BKS/XPC assert failures.
             std::unique_lock lock{shared->mutex()};
             ++shared->invalidate_gen;
+            emitter.UnlinkAll();
             emitter.ClearCache();
             return;
         }

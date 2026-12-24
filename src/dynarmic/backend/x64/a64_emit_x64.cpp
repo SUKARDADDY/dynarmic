@@ -2137,6 +2137,17 @@ std::string A64EmitX64::MemoryReport() const {
     return r;
 }
 
+// Threads inside translated code go on in it after a ClearCache: its links and return sites lead to the dispatcher then.
+void A64EmitX64::UnlinkAll() {
+    code.EnableWriting();
+    patch_information.ForEach([](u64, PatchInformation::Kind kind, CodePtr site, s32 stub) {
+        if (kind == PatchInformation::REL32) {
+            WriteRel32(site, nullptr, stub);
+        }
+    });
+    code.DisableWriting();
+}
+
 void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
@@ -2394,7 +2405,11 @@ void A64EmitX64::GenTerminalHandlers() {
         // A call that found no room: a halt (the guest PC is stored), or the calls really reach the limit: forget them.
         // rax: the call site, to go on.
         Xbyak::Label halted, room;
-        code.align();
+        if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+            code.align();
+            terminal_handler_br_check = code.getCurr<const void*>();  // the same for a br, which goes on in the dispatcher
+            code.lea(rax, ptr[code.rip + rsb_cache_miss_entry]);
+        }
         terminal_handler_call_check = code.getCurr<const void*>();
         code.mov(rcx, qword[r15 + JSO(call_stack_base)]);
         code.sub(rcx, static_cast<u32>(BlockOfCode::kCallStackBytes));
@@ -2910,7 +2925,7 @@ void A64EmitX64::EmitA64SetFPSR(A64EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetPC(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (code.HostCallStack() && !pending_call && !args[0].IsImmediate() && !args[0].IsInXmm() && inst == &ctx.block.back() &&
+    if (code.HostCallStack() && conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !ctx.IsSingleStep() && !pending_call && !args[0].IsImmediate() && !args[0].IsInXmm() && inst == &ctx.block.back() &&
         boost::get<IR::Term::PopRSBHint>(&ctx.block.TerminalRef())) {
         const Xbyak::Reg64 pc = ctx.reg_alloc.UseGpr(args[0]);
         if (pc != rax) {
@@ -3135,21 +3150,12 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
     }
 
     const auto* link = boost::get<IR::Term::LinkBlock>(&terminal);
-    const bool forward = link && A64::LocationDescriptor{link->next}.PC() > A64::LocationDescriptor{initial_location}.PC();
-    if (!forward) {  // every cycle of calls has a call that is not a forward one: those see a halt and keep the stack in bounds
+    if (!link || !IsForward(*link, initial_location)) {
         const auto full = std::make_shared<Xbyak::Label>(), go_on = std::make_shared<Xbyak::Label>();
         code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);
         code.jb(*full, code.T_NEAR);
         code.L(*go_on);
-        terminal_cold.push_back([this, full, go_on, target = link ? std::optional{link->next} : std::nullopt] {
-            code.L(*full);
-            if (target) {
-                code.mov(rax, A64::LocationDescriptor{*target}.PC());
-                code.mov(qword[r15 + JSO(pc)], rax);
-            }
-            code.lea(rax, ptr[code.rip + *go_on]);
-            code.jmp(terminal_handler_call_check);
-        });
+        EmitNoRoom(full, go_on, link ? std::optional{link->next} : std::nullopt);
     }
     const auto push_return = [&] {
         if (x30_stored != next_pc) {
@@ -3189,6 +3195,25 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
     EmitCallReturnSite(next);
     code.L(body);
     EmitX64::EmitTerminal(terminal, initial_location, is_single_step);
+}
+
+// Every cycle in the guest's code has a call, a br or a link that is not a forward one. Those see a halt and keep the pushed
+// calls in bounds, by one compare of rsp: HaltExecution takes the room away. This is their other side; it comes back to go_on.
+// target: where the guest goes, if [r15 + pc] doesn't say.
+void A64EmitX64::EmitNoRoom(std::shared_ptr<Xbyak::Label> full, std::shared_ptr<Xbyak::Label> go_on, std::optional<IR::LocationDescriptor> target) {
+    terminal_cold.push_back([this, full, go_on, target] {
+        code.L(*full);
+        if (target) {
+            code.mov(rax, A64::LocationDescriptor{*target}.PC());
+            code.mov(qword[r15 + JSO(pc)], rax);
+        }
+        code.lea(rax, ptr[code.rip + *go_on]);
+        code.jmp(terminal_handler_call_check);
+    });
+}
+
+bool A64EmitX64::IsForward(const IR::Term::LinkBlock& link, IR::LocationDescriptor from) const {
+    return !conf.halt_check_all_links && A64::LocationDescriptor{link.next}.PC() > A64::LocationDescriptor{from}.PC();
 }
 
 void A64EmitX64::EmitCallReturnSite(IR::LocationDescriptor next) {
@@ -3247,10 +3272,13 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
 // The end of a block on a host condition: a jcc straight to a forward target, the other side after it.
 void A64EmitX64::EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step) {
     const auto forward = [&](const IR::Terminal& t) -> std::optional<IR::LocationDescriptor> {
+        if (!conf.HasOptimization(OptimizationFlag::BlockLinking)) {
+            return std::nullopt;
+        }
         if (const auto* l = boost::get<IR::Term::LinkBlockFast>(&t)) {
             return l->next;
         }
-        if (const auto* l = boost::get<IR::Term::LinkBlock>(&t); l && A64::LocationDescriptor{l->next}.PC() > A64::LocationDescriptor{initial_location}.PC()) {
+        if (const auto* l = boost::get<IR::Term::LinkBlock>(&t); l && IsForward(*l, initial_location)) {
             return l->next;
         }
         return std::nullopt;
@@ -3300,11 +3328,12 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, int budget, int depth) {
             return frame_restored && conf.flags_undefined_across_calls && done(true);
         }
         if ((i & 0xFFFF'FC1F) == 0xD63F'0000 || i == 0xD61F'0200 || i == 0xD61F'0220) {  // blr; br x16, br x17: an import's stub
-            return conf.flags_undefined_across_calls && done(true);
+            const bool call = (i & 0xFFFF'FC1F) == 0xD63F'0000;
+            return conf.flags_undefined_across_calls && !(call && FlagsReadAt(pc + 4)) && done(true);
         }
         if ((i & 0xFC00'0000) == 0x9400'0000) {  // bl
             const u64 to = pc + (static_cast<s64>(static_cast<s32>(i << 6)) >> 4);
-            return depth > 0 && FlagsUnreadAt(to, budget - 1, depth - 1) && done(true);
+            return depth > 0 && !FlagsReadAt(pc + 4) && FlagsUnreadAt(to, budget - 1, depth - 1) && done(true);
         }
         if ((i & 0x7E40'7FFF) == 0x2840'7BFD) {  // ldp x29, x30, [sp...]
             frame_restored = true;
@@ -3333,13 +3362,40 @@ bool A64EmitX64::FlagsUnreadAt(u64 pc, int budget, int depth) {
     return false;
 }
 
-bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, bool is_call, bool frame_restored) {
+// Whether the code a call returns to reads NZCV before it writes it: hand-written code keeps a compare across a call that it
+// knows to leave the flags alone (dav1d's save_tmvs in WebCore: cmp; blr; b.lt).
+bool A64EmitX64::FlagsReadAt(u64 pc) {
+    const u64 start = pc;
+    for (; pc < start + 16 * 4; pc += 4) {
+        const auto word = conf.callbacks->MemoryReadCode(pc);
+        if (!word) {
+            break;
+        }
+        const u32 i = *word;
+        if ((i & 0xFF00'0010) == 0x5400'0000 || (i & 0x1FE0'0000) == 0x1A80'0000 || (i & 0x1FE0'FC00) == 0x1A00'0000 || (i & 0x3FE0'0000) == 0x3A40'0000 ||
+            (i & 0xFF20'0C00) == 0x1E20'0C00 || (i & 0xFF20'0C00) == 0x1E20'0400 || (i & 0xFFFF'FFE0) == 0xD53B'4200) {
+            return true;  // b.cond, csel, adc / sbc, ccmp, fcsel, fccmp, mrs nzcv
+        }
+        if ((i & 0x3F80'0000) == 0x3100'0000 || (i & 0x3F00'0000) == 0x2B00'0000 || (i & 0x7F80'0000) == 0x7200'0000 || (i & 0x7F00'0000) == 0x6A00'0000 ||
+            (i & 0xFF20'FC07) == 0x1E20'2000 || (i & 0xFFFF'FC00) == 0x1E7E'0000 || (i & 0x1C00'0000) == 0x1400'0000) {
+            break;  // written (by fjcvtzs too), or the code goes elsewhere
+        }
+    }
+    flag_lookahead.emplace_back(start, pc + 4);
+    return false;
+}
+
+// return_pc: of the call the block ends in, if it does
+bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, std::optional<u64> return_pc, bool frame_restored) {
     const auto at = [this](const IR::LocationDescriptor& l) { return FlagsUnreadAt(A64::LocationDescriptor{l}.PC(), 24, 3); };
+    if (return_pc && FlagsReadAt(*return_pc)) {
+        return false;
+    }
     if (boost::get<IR::Term::PopRSBHint>(&terminal)) {
         return frame_restored && conf.flags_undefined_across_calls;
     }
     if (boost::get<IR::Term::FastDispatchHint>(&terminal)) {
-        return is_call && conf.flags_undefined_across_calls;
+        return return_pc && conf.flags_undefined_across_calls;
     }
     if (const auto* t = boost::get<IR::Term::LinkBlock>(&terminal)) {
         return at(t->next);
@@ -3348,20 +3404,22 @@ bool A64EmitX64::FlagsUnreadAfter(const IR::Terminal& terminal, bool is_call, bo
         return at(t->next);
     }
     if (const auto* t = boost::get<IR::Term::If>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, false, frame_restored) && FlagsUnreadAfter(t->else_, false, frame_restored);
+        return FlagsUnreadAfter(t->then_, {}, frame_restored) && FlagsUnreadAfter(t->else_, {}, frame_restored);
     }
     if (const auto* t = boost::get<IR::Term::CheckBit>(&terminal)) {
-        return FlagsUnreadAfter(t->then_, false, frame_restored) && FlagsUnreadAfter(t->else_, false, frame_restored);
+        return FlagsUnreadAfter(t->then_, {}, frame_restored) && FlagsUnreadAfter(t->else_, {}, frame_restored);
     }
     return false;
 }
 
 void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
     std::vector<IR::Inst*> insts;
-    bool is_call = false;
+    std::optional<u64> return_pc;
     for (auto& inst : ctx.block) {
         insts.push_back(&inst);
-        is_call |= inst.GetOpcode() == IR::Opcode::PushRSB;
+        if (inst.GetOpcode() == IR::Opcode::PushRSB) {
+            return_pc = A64::LocationDescriptor{IR::LocationDescriptor{inst.GetArg(0).GetU64()}}.PC();
+        }
     }
     // the block's guest code has an ldp x29, x30, [sp...] (FlagsUnreadAt)
     const auto restores_frame = [&] {
@@ -3426,6 +3484,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
             case IR::Opcode::A64SideExitIf:
                 needed = !held || !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(1).GetU64()}}.PC(), 24, 3);
                 conds.push_back(insts[m]->GetArg(0).GetCond());
+                held = false;  // Emit does not follow them past it
                 break;
             case IR::Opcode::A64SideExitIfBit:
                 needed = !FlagsUnreadAt(A64::LocationDescriptor{IR::LocationDescriptor{insts[m]->GetArg(2).GetU64()}}.PC(), 24, 3);
@@ -3463,7 +3522,7 @@ void A64EmitX64::FindUnreadFlags(A64EmitContext& ctx) {
             }
             if (!needed) {
                 if (!unread_after) {
-                    unread_after = FlagsUnreadAfter(ctx.block.TerminalRef(), is_call, restores_frame());
+                    unread_after = FlagsUnreadAfter(ctx.block.TerminalRef(), return_pc, restores_frame());
                 }
                 needed = !*unread_after;
             }
@@ -3502,10 +3561,9 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::ReturnToDispatch, IR::LocationDescri
 void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     // x86Sim Perf 9: a forward link (target above this block's start) skips the halt check. Any cycle of direct
     // links has a link whose target is at or below its block's start, and that one still checks, so a thread in a
-    // loop still sees HaltExecution (indirect branches never checked). X86SIM_A64_HALT_ALL=1 via conf: every link.
-    if (!conf.enable_cycle_counting && !conf.halt_check_all_links && !is_single_step &&
-        conf.HasOptimization(OptimizationFlag::BlockLinking) &&
-        A64::LocationDescriptor{terminal.next}.PC() > A64::LocationDescriptor{initial_location}.PC()) {
+    // loop still sees HaltExecution. X86SIM_A64_HALT_ALL=1 via conf: every link.
+    if (!conf.enable_cycle_counting && !is_single_step && conf.HasOptimization(OptimizationFlag::BlockLinking) &&
+        IsForward(terminal, initial_location)) {
         EmitTerminalImpl(IR::Term::LinkBlockFast{terminal.next}, initial_location, is_single_step);
         return;
     }
@@ -3526,16 +3584,12 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
             EmitPatchJg(terminal.next);
         }
     } else if (code.HostCallStack()) {
-        code.cmp(dword[r15 + JSO(halt_reason)], 0);
-        EmitRel32Link(4, terminal.next);
-        const auto halted = std::make_shared<Xbyak::Label>();
-        code.jmp(*halted, code.T_NEAR);
-        terminal_cold.push_back([this, halted, target = terminal.next] {
-            code.L(*halted);
-            code.mov(rax, A64::LocationDescriptor{target}.PC());
-            code.mov(qword[r15 + JSO(pc)], rax);
-            code.ForceReturnFromRunCode();
-        });
+        const auto full = std::make_shared<Xbyak::Label>(), again = std::make_shared<Xbyak::Label>();
+        code.L(*again);
+        code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);
+        EmitRel32Link(3, terminal.next);  // jae
+        code.jmp(*full, code.T_NEAR);
+        EmitNoRoom(full, again, terminal.next);
         return;
     } else {
         code.cmp(dword[r15 + JSO(halt_reason)], 0);
@@ -3597,6 +3651,10 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::FastDispatchHint, IR::LocationDescri
     if (!conf.HasOptimization(OptimizationFlag::FastDispatch) || is_single_step) {
         code.ReturnFromRunCode();
         return;
+    }
+    if (code.HostCallStack()) {
+        code.cmp(rsp, qword[r15 + JSO(call_stack_limit)]);  // see EmitNoRoom
+        code.jb(terminal_handler_br_check);
     }
     if (InlineFastDispatch()) {
         EmitInlineFastDispatch(initial_location, false);
