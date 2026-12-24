@@ -132,7 +132,9 @@ void A32EmitX64::GenFastmemFallbacks() {
 }
 
 #define Axx A32
+#define AxxJSO(field) offsetof(A32JitState, field)
 #include "dynarmic/backend/x64/emit_x64_memory.cpp.inc"
+#undef AxxJSO
 #undef Axx
 
 void A32EmitX64::EmitA32ReadMemory8(A32EmitContext& ctx, IR::Inst* inst) {
