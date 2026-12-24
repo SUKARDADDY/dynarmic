@@ -94,7 +94,9 @@ void FoldAdd(IR::Inst& inst, bool is_32_bit) {
 
     if (!lhs.IsImmediate() && rhs.IsImmediate()) {
         const IR::Inst* lhs_inst = lhs.GetInstRecursive();
-        if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
+        // x86Sim: not when the inner sum is used otherwise too (written to a register: a prologue's new sp): it is there
+        // then, and the value it was computed from need not outlive it
+        if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate() && lhs_inst->UseCount() == 1) {
             const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1();
             if (combined == 0) {
                 inst.ReplaceUsesWith(lhs_inst->GetArg(0));
@@ -202,8 +204,23 @@ void FoldEOR(IR::Inst& inst, bool is_32_bit) {
     }
 }
 
+// x86Sim: the low part of a value that was extended from that size is the value it was extended from (a W register
+// written and then read as X, or the other way round, a byte loaded and used as an index, ...)
+template<typename... Ops>
+bool FoldLowPartOfExtended(IR::Inst& inst, Ops... extensions) {
+    if (inst.GetArg(0).IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* arg = inst.GetArg(0).GetInstRecursive();
+    if (((arg->GetOpcode() != extensions) && ...)) {
+        return false;
+    }
+    inst.ReplaceUsesWith(arg->GetArg(0));
+    return true;
+}
+
 void FoldLeastSignificantByte(IR::Inst& inst) {
-    if (!inst.AreAllArgsImmediates()) {
+    if (FoldLowPartOfExtended(inst, Op::ZeroExtendByteToWord, Op::SignExtendByteToWord) || !inst.AreAllArgsImmediates()) {
         return;
     }
 
@@ -212,7 +229,7 @@ void FoldLeastSignificantByte(IR::Inst& inst) {
 }
 
 void FoldLeastSignificantHalf(IR::Inst& inst) {
-    if (!inst.AreAllArgsImmediates()) {
+    if (FoldLowPartOfExtended(inst, Op::ZeroExtendHalfToWord, Op::SignExtendHalfToWord) || !inst.AreAllArgsImmediates()) {
         return;
     }
 
@@ -221,7 +238,7 @@ void FoldLeastSignificantHalf(IR::Inst& inst) {
 }
 
 void FoldLeastSignificantWord(IR::Inst& inst) {
-    if (!inst.AreAllArgsImmediates()) {
+    if (FoldLowPartOfExtended(inst, Op::ZeroExtendWordToLong, Op::SignExtendWordToLong) || !inst.AreAllArgsImmediates()) {
         return;
     }
 
@@ -375,6 +392,34 @@ void FoldZeroExtendXToLong(IR::Inst& inst) {
 
     const u64 value = inst.GetArg(0).GetImmediateAsU64();
     inst.ReplaceUsesWith(IR::Value{value});
+}
+// x86Sim: CLZ of RBIT (how arm64 counts trailing zeros: strcmp, bit scans)
+void FoldCountLeadingZeros(IR::Block& block, IR::Inst& inst) {
+    if (inst.GetArg(0).IsImmediate()) {
+        return;
+    }
+    const IR::Inst* arg = inst.GetArg(0).GetInstRecursive();
+    if (arg->GetOpcode() != Op::ReverseBits32 && arg->GetOpcode() != Op::ReverseBits64) {
+        return;
+    }
+    IR::IREmitter ir{block};
+    ir.SetInsertionPointBefore(&inst);
+    inst.ReplaceUsesWith(ir.CountTrailingZeros(IR::U32U64{arg->GetArg(0)}));
+}
+
+// x86Sim: TBZ / TBNZ of a W register: the bit of the value itself, without its extension to 64 bits
+void FoldTestBit(IR::Inst& inst) {
+    if (inst.GetArg(0).IsImmediate() || !inst.GetArg(1).IsImmediate() || inst.GetArg(1).GetU8() >= 32) {
+        return;
+    }
+    const IR::Inst* extension = inst.GetArg(0).GetInstRecursive();
+    if (extension->GetOpcode() != Op::ZeroExtendWordToLong || extension->GetArg(0).IsImmediate()) {
+        return;
+    }
+    const IR::Inst* low = extension->GetArg(0).GetInstRecursive();
+    if (low->GetOpcode() == Op::LeastSignificantWord) {
+        inst.SetArg(0, low->GetArg(0));
+    }
 }
 }  // Anonymous namespace
 
@@ -551,6 +596,13 @@ void ConstantPropagation(IR::Block& block) {
         case Op::ByteReverseHalf:
         case Op::ByteReverseDual:
             FoldByteReverse(inst, opcode);
+            break;
+        case Op::TestBit:
+            FoldTestBit(inst);
+            break;
+        case Op::CountLeadingZeros32:
+        case Op::CountLeadingZeros64:
+            FoldCountLeadingZeros(block, inst);
             break;
         default:
             break;

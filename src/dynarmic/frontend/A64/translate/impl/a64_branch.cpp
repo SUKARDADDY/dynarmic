@@ -47,8 +47,7 @@ bool TranslatorVisitor::B_uncond(Imm<26> imm26) {
 bool TranslatorVisitor::BL(Imm<26> imm26) {
     const s64 offset = concatenate(imm26, Imm<2>{0}).SignExtend<s64>();
 
-    X(64, Reg::R30, ir.Imm64(ir.PC() + 4));
-    ir.PushRSB(ir.current_location->AdvancePC(4));
+    ir.PushReturn();
 
     const u64 target = ir.PC() + offset;
     ir.SetTerm(IR::Term::LinkBlock{ir.current_location->SetPC(target)});
@@ -58,8 +57,7 @@ bool TranslatorVisitor::BL(Imm<26> imm26) {
 bool TranslatorVisitor::BLR(Reg Rn) {
     const auto target = X(64, Rn);
 
-    X(64, Reg::R30, ir.Imm64(ir.PC() + 4));
-    ir.PushRSB(ir.current_location->AdvancePC(4));
+    ir.PushReturn();
 
     ir.SetPC(target);
     ir.SetTerm(IR::Term::FastDispatchHint{});
@@ -75,9 +73,10 @@ bool TranslatorVisitor::BR(Reg Rn) {
 }
 
 bool TranslatorVisitor::RET(Reg Rn) {
-    const auto target = X(64, Rn);
-
-    ir.SetPC(target);
+    if (Rn != Reg::R30) {  // x86Sim: not a call's return address: no prediction
+        return BR(Rn);
+    }
+    ir.PopReturn();
     ir.SetTerm(IR::Term::PopRSBHint{});
     return false;
 }

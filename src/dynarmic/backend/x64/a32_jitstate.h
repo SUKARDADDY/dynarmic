@@ -30,6 +30,7 @@ struct A32JitState {
 
     u32 cpsr_ge = 0;
     u32 cpsr_q = 0;
+    static constexpr bool kNzcvSubForm = false;
     u32 cpsr_nzcv = 0;
     u32 cpsr_jaifm = 0;
     u32 Cpsr() const;

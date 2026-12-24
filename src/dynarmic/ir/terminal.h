@@ -10,6 +10,7 @@
 
 #include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/location_descriptor.h"
+#include "dynarmic/ir/nzcv_recipe.h"
 
 namespace Dynarmic::IR {
 namespace Term {
@@ -42,6 +43,7 @@ struct LinkBlock {
     explicit LinkBlock(const LocationDescriptor& next_)
             : next(next_) {}
     LocationDescriptor next;  ///< Location descriptor for next block.
+    NzcvNeed nzcv_need = NzcvNeed::Word;  ///< x86Sim: what the code at next needs of NZCV
 };
 
 /**

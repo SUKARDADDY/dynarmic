@@ -291,6 +291,9 @@ void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR:
     case PatchInformation::MOV_RCX:
         EmitPatchMovRcx(target_code_ptr);
         break;
+    case PatchInformation::JCC:
+        EmitPatchJcc(target_desc, target_code_ptr);
+        break;
     }
 }
 
@@ -329,7 +332,7 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     code.call(rax);
 }
 
-void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
+void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target, bool loc_desc_loaded) {
     using namespace Xbyak::util;
 
     const auto block = GetBasicBlock(target);
@@ -337,7 +340,9 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
 
-    code.mov(loc_desc_reg, target.Value());
+    if (!loc_desc_loaded) {
+        code.mov(loc_desc_reg, target.Value());
+    }
 
     if (atomic_patch_sites) {
         // the imm64 of `mov rcx, imm64` (bytes 2-9) must be 8-byte aligned
@@ -393,10 +398,11 @@ void EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
     const u64 unique_hash_of_target = args[0].GetImmediateU64();
 
     ctx.reg_alloc.ScratchGpr(HostLoc::RCX);
-    const Xbyak::Reg64 loc_desc_reg = ctx.reg_alloc.ScratchGpr();
+    const bool loaded = ctx.reg_alloc.IsConstantInGpr(unique_hash_of_target);  // x86Sim: X30 of the call
+    const Xbyak::Reg64 loc_desc_reg = loaded ? ctx.reg_alloc.ConstantGpr(unique_hash_of_target) : ctx.reg_alloc.ScratchGpr();
     const Xbyak::Reg64 index_reg = ctx.reg_alloc.ScratchGpr();
 
-    PushRSBHelper(loc_desc_reg, index_reg, IR::LocationDescriptor{unique_hash_of_target});
+    PushRSBHelper(loc_desc_reg, index_reg, IR::LocationDescriptor{unique_hash_of_target}, loaded);
 }
 
 void EmitX64::EmitGetCarryFromOp(EmitContext& ctx, IR::Inst* inst) {
@@ -451,6 +457,10 @@ void EmitX64::EmitGetNZFromOp(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.nzcv_in_host_flags) {
+        ctx.reg_alloc.RegisterPseudoOperation(inst, true);
+        return;
+    }
     if (ctx.reg_alloc.IsValueLive(inst)) {
         ctx.reg_alloc.RegisterPseudoOperation(inst);
         return;
@@ -476,8 +486,14 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
     code.test(value, value);
-    code.lahf();
-    code.mov(al, 0);
+    if (code.GetJitStateInfo().nzcv_sub_form) {
+        code.stc();  // the borrow: a logical operation clears the guest's C
+        code.lahf();
+        code.setl(al);
+    } else {
+        code.lahf();
+        code.mov(al, 0);
+    }
     ctx.reg_alloc.DefineValue(inst, nzcv);
 }
 
@@ -507,9 +523,13 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
         value |= mcl::bit::get_bit<30>(args[0].GetImmediateU32()) ? (1 << 14) : 0;
         value |= mcl::bit::get_bit<29>(args[0].GetImmediateU32()) ? (1 << 8) : 0;
         value |= mcl::bit::get_bit<28>(args[0].GetImmediateU32()) ? (1 << 0) : 0;
+        if (code.GetJitStateInfo().nzcv_sub_form) {
+            value = NZCV::ToSubForm(args[0].GetImmediateU32());
+        }
         code.mov(nzcv, value);
         ctx.reg_alloc.DefineValue(inst, nzcv);
     } else if (code.HasHostFeature(HostFeature::FastBMI2)) {
+        ASSERT(!code.GetJitStateInfo().nzcv_sub_form);  // x86Sim: A64 only has immediates here
         const Xbyak::Reg32 nzcv = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
         const Xbyak::Reg32 tmp = ctx.reg_alloc.ScratchGpr().cvt32();
 
@@ -519,6 +539,7 @@ void EmitX64::EmitNZCVFromPackedFlags(EmitContext& ctx, IR::Inst* inst) {
 
         ctx.reg_alloc.DefineValue(inst, nzcv);
     } else {
+        ASSERT(!code.GetJitStateInfo().nzcv_sub_form);
         const Xbyak::Reg32 nzcv = ctx.reg_alloc.UseScratchGpr(args[0]).cvt32();
 
         code.shr(nzcv, 28);
@@ -534,26 +555,106 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
 }
 
+u8 EmitX64::HostCond(IR::Cond cond) {
+    switch (cond) {
+    case IR::Cond::EQ: return 0x4;  // z
+    case IR::Cond::NE: return 0x5;
+    case IR::Cond::CS: return 0x3;  // ae: CF is the borrow
+    case IR::Cond::CC: return 0x2;
+    case IR::Cond::MI: return 0x8;
+    case IR::Cond::PL: return 0x9;
+    case IR::Cond::VS: return 0x0;
+    case IR::Cond::VC: return 0x1;
+    case IR::Cond::HI: return 0x7;
+    case IR::Cond::LS: return 0x6;
+    case IR::Cond::GE: return 0xD;
+    case IR::Cond::LT: return 0xC;
+    case IR::Cond::GT: return 0xF;
+    case IR::Cond::LE: return 0xE;
+    default: ASSERT_FALSE("No host condition for cond {}", static_cast<size_t>(cond));
+    }
+}
+
+bool EmitX64::TestNeedsTmp(IR::Cond cond) const {
+    switch (cond) {
+    case IR::Cond::GE:
+    case IR::Cond::LT:
+    case IR::Cond::GT:
+    case IR::Cond::LE:
+        return stored_l == StoredL::Unknown;
+    case IR::Cond::VS:
+    case IR::Cond::VC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void EmitX64::EmitStoredL(Xbyak::Reg32 tmp) {
+    const Xbyak::Address in_state = dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv];
+    const Xbyak::Operand& word = nzcv_pinned ? static_cast<const Xbyak::Operand&>(*nzcv_pinned) : in_state;
+    code.mov(tmp, word);
+    code.shr(tmp, NZCV::x64_n_flag_bit);
+    code.bt(word, static_cast<u8>(NZCV::sub_s_bit));
+    code.cmovnc(tmp, word);
+}
+
+u8 EmitX64::TestStoredNzcv(IR::Cond cond, Xbyak::Reg32 tmp) {
+    constexpr u8 c = 0x2, nc = 0x3, z = 0x4, nz = 0x5;
+    const Xbyak::Address in_state = dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv];
+    const Xbyak::Operand& word = nzcv_pinned ? static_cast<const Xbyak::Operand&>(*nzcv_pinned) : in_state;
+    const auto bit = [&](size_t n) { code.bt(word, static_cast<u8>(n)); };
+    const auto any = [&](u32 mask) { code.test(word, mask); };
+    switch (cond) {
+    case IR::Cond::EQ: bit(NZCV::x64_z_flag_bit); return c;
+    case IR::Cond::NE: bit(NZCV::x64_z_flag_bit); return nc;
+    case IR::Cond::CS: bit(NZCV::x64_c_flag_bit); return nc;
+    case IR::Cond::CC: bit(NZCV::x64_c_flag_bit); return c;
+    case IR::Cond::MI: bit(NZCV::x64_n_flag_bit); return c;
+    case IR::Cond::PL: bit(NZCV::x64_n_flag_bit); return nc;
+    case IR::Cond::HI: any(NZCV::sub_b_mask | NZCV::sub_z_mask); return z;
+    case IR::Cond::LS: any(NZCV::sub_b_mask | NZCV::sub_z_mask); return nz;
+    case IR::Cond::GE:
+    case IR::Cond::LT:
+        if (stored_l != StoredL::Unknown) {
+            bit(stored_l == StoredL::IsN ? NZCV::x64_n_flag_bit : NZCV::x64_v_flag_bit);
+        } else {
+            EmitStoredL(tmp);
+            code.bt(tmp, 0);
+        }
+        return cond == IR::Cond::LT ? c : nc;
+    case IR::Cond::GT:
+    case IR::Cond::LE:
+        if (stored_l != StoredL::Unknown) {
+            any((stored_l == StoredL::IsN ? NZCV::sub_n_mask : NZCV::sub_l_mask) | NZCV::sub_z_mask);
+            return cond == IR::Cond::LE ? nz : z;
+        }
+        EmitStoredL(tmp);
+        code.shl(tmp, NZCV::x64_z_flag_bit);
+        code.or_(tmp, word);
+        code.bt(tmp, NZCV::x64_z_flag_bit);
+        return cond == IR::Cond::LE ? c : nc;
+    case IR::Cond::VS:
+    case IR::Cond::VC:  // V = L ^ N
+        EmitStoredL(tmp);
+        code.shl(tmp, NZCV::x64_n_flag_bit);
+        code.xor_(tmp, word);
+        code.bt(tmp, NZCV::x64_n_flag_bit);
+        return cond == IR::Cond::VS ? c : nc;
+    default: ASSERT_FALSE("No test for cond {}", static_cast<size_t>(cond));
+    }
+}
+
 Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
     Xbyak::Label pass;
 
     if (host_flags_hold_nzcv) {
-        // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
-        switch (cond) {
-        case IR::Cond::EQ: code.jz(pass); return pass;
-        case IR::Cond::NE: code.jnz(pass); return pass;
-        case IR::Cond::CS: code.jc(pass); return pass;
-        case IR::Cond::CC: code.jnc(pass); return pass;
-        case IR::Cond::MI: code.js(pass); return pass;
-        case IR::Cond::PL: code.jns(pass); return pass;
-        case IR::Cond::VS: code.jo(pass); return pass;
-        case IR::Cond::VC: code.jno(pass); return pass;
-        case IR::Cond::GE: code.jge(pass); return pass;
-        case IR::Cond::LT: code.jl(pass); return pass;
-        case IR::Cond::GT: code.jg(pass); return pass;
-        case IR::Cond::LE: code.jle(pass); return pass;
-        default: break;  // HI/LS (C and Z together): from the stored NZCV below
-        }
+        code.j_cc(HostCond(cond), pass);
+        return pass;
+    }
+    if (code.GetJitStateInfo().nzcv_sub_form) {
+        code.j_cc(TestStoredNzcv(cond, eax), pass);
+        return pass;
     }
 
     if (nzcv_pinned) {

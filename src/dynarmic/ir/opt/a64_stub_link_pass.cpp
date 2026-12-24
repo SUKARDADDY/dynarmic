@@ -18,20 +18,16 @@ namespace Dynarmic::Optimization {
 // jump, so every call through one is a FastDispatch lookup. After constant propagation the target is a 64-bit load
 // from a constant address. When the embedder can read that slot now (UserCallbacks::MemoryReadConstant64: the
 // shared cache's bound GOTs), the block keeps the load and the jump to it, and links directly to the value it read,
-// guarded: check bit = (loaded == expected), CheckBit{LinkBlock{expected}, FastDispatchHint}. A slot that changes
-// later (interposing, rebinding) takes the old path; nothing is assumed.
+// guarded: StubGuard(loaded, expected) in place of the SetPC, CheckBit{LinkBlock{expected}, FastDispatchHint}. A slot
+// that changes later (interposing, rebinding) is dispatched to what was loaded; nothing is assumed.
 void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb) {
     if (!boost::get<IR::Term::FastDispatchHint>(&block.TerminalRef()))
         return;
 
-    IR::Inst* set_pc = nullptr;
-    for (auto& inst : block) {
-        if (inst.GetOpcode() == IR::Opcode::A64SetPC)
-            set_pc = &inst;
-        else if (inst.GetOpcode() == IR::Opcode::A64SetCheckBit)
-            return;
-    }
-    if (!set_pc || set_pc->GetArg(0).IsImmediate())
+    if (block.empty())
+        return;
+    IR::Inst* const set_pc = &block.back();
+    if (set_pc->GetOpcode() != IR::Opcode::A64SetPC || set_pc->GetArg(0).IsImmediate())
         return;
     // SetPC's argument is X(Rn) read back through Identity (IdentityRemovalPass runs after this pass)
     IR::Inst* load = set_pc->GetArg(0).GetInst();
@@ -44,10 +40,26 @@ void A64StubLinkPass(IR::Block& block, A64::UserCallbacks* cb) {
     if (!target || (*target & 3) != 0)
         return;
 
+    // The ADRP's page in x16 is replaced by the loaded value, and only the load comes between: it cannot fault (the slot
+    // was just read, in memory every process has mapped), so no one can see the page there.
+    IR::Inst* page = nullptr;
+    bool only_load = true;
+    for (auto& inst : block) {
+        only_load = only_load && (!inst.MayHaveSideEffects() || inst.WritesToCoreRegister() || &inst == load);
+        if (inst.GetOpcode() != IR::Opcode::A64SetX) {
+            continue;
+        }
+        if (page && only_load && page->GetArg(0).GetA64RegRef() == inst.GetArg(0).GetA64RegRef()) {
+            page->Invalidate();
+        }
+        page = inst.GetArg(1).IsImmediate() ? &inst : nullptr;
+    }
+
     A64::IREmitter ir{block};
     ir.SetInsertionPointAfter(set_pc);
-    const IR::U64 loaded{IR::Value{load}};
-    ir.SetCheckBit(ir.IsZero(IR::U64{ir.Sub(loaded, ir.Imm64(*target))}));
+    ir.StubGuard(IR::U64{IR::Value{load}}, *target);
+    set_pc->Invalidate();
+    block.Instructions().erase(IR::Block::iterator{set_pc});
 
     const auto here = A64::LocationDescriptor{block.Location()};
     block.ReplaceTerminal(IR::Term::CheckBit{IR::Term::LinkBlock{here.SetPC(*target)}, IR::Term::FastDispatchHint{}});

@@ -409,6 +409,15 @@ void EmitExclusiveSlotPointer(BlockOfCode& code, const UserConfig& conf, Xbyak::
     }
 }
 
+// x86Sim: the reservation is the running thread's own (A64JitState::own_excl_address / own_excl_value, where
+// excl_address_ptr / excl_value_ptr point then): no pointers to load. Its address alone says whether there is one: a
+// STXR that uses it up leaves kNoReservation there, so exclusive_state is not needed. CLREX and svc leave it there too
+// (A64EmitX64::EmitEndReservation).
+template<typename UserConfig>
+bool OwnReservation(const UserConfig& conf) {
+    return SharedTranslations(conf) && conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
+}
+
 template<typename UserConfig>
 void EmitExclusiveTestAndClear(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 vaddr, Xbyak::Reg64 pointer, Xbyak::Reg64 tmp) {
     if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {

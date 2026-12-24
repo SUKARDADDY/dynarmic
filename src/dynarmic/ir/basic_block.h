@@ -9,6 +9,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <mcl/container/intrusive_list.hpp>
 #include <mcl/stdint.hpp>
@@ -103,6 +105,26 @@ public:
     /// Sets the end location for this basic block.
     void SetEndLocation(const LocationDescriptor& descriptor);
 
+    /// x86Sim: the guest code around this block that its translation also depends on (A64NzcvExitPass; begin > end: none):
+    /// a change there invalidates the block
+    u64 LookaheadBegin() const { return lookahead_begin; }
+    u64 LookaheadEnd() const { return lookahead_end; }
+    void SetLookahead(u64 begin, u64 end) {
+        lookahead_begin = begin;
+        lookahead_end = end;
+    }
+    /// x86Sim: the recipe that gives the NZCV set by the A64SetNZCV `set` at every guest memory access until NZCV is set
+    /// again, here or (LinkBlock::nzcv_need is Recipe) after this block; None: there is none, or no access
+    NzcvRecipe GetNzcvRecipe(const Inst& set) const {
+        for (const auto& [inst, recipe] : nzcv_recipes) {
+            if (inst == &set) {
+                return recipe;
+            }
+        }
+        return {};
+    }
+    void AddNzcvRecipe(const Inst& set, const NzcvRecipe& recipe) { nzcv_recipes.emplace_back(&set, recipe); }
+
     /// Gets the condition required to pass in order to execute this block.
     Cond GetCondition() const;
     /// Sets the condition required to pass in order to execute this block.
@@ -146,6 +168,9 @@ private:
     LocationDescriptor location;
     /// Description of the end location of this block
     LocationDescriptor end_location;
+    /// x86Sim: see LookaheadBegin
+    u64 lookahead_begin = ~u64(0), lookahead_end = 0;
+    std::vector<std::pair<const Inst*, NzcvRecipe>> nzcv_recipes;
     /// Conditional to pass in order to execute this block
     Cond cond;
     /// Block to execute next if `cond` did not pass.

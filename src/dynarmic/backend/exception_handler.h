@@ -34,12 +34,26 @@ namespace Dynarmic::Backend {
 struct FakeCall {
     u64 call_rip;
     u64 ret_rip;
-    // x86Sim: a folded [base + disp] access, whose fallback reads the address from base: before the call add adjust_by
-    // to this GPR (Xbyak index; -1: none) and push adjust_by, ret_rip and fixup_rip (the call returns to the fixup,
-    // which subtracts the pushed adjust_by from the register and returns to ret_rip, dropping it)
-    int adjust_reg = -1;
-    s64 adjust_by = 0;
-    u64 fixup_rip = 0;
+    // x86Sim: a folded [base + index * scale + disp] access, whose fallback reads the address from addr_reg (Xbyak
+    // indices; -1: none): that register gets the address for the call, its value is pushed below ret_rip and the call
+    // returns to restore_rip, which pops it and returns to ret_rip. No other register changes.
+    int addr_reg = -1;
+    int base = -1;
+    int index = -1;
+    int scale = 0;
+    s64 disp = 0;
+    u64 restore_rip = 0;
+    // x86Sim: what is left to do after the fallback: it (or the above) returns to finish_rip, which returns to ret_rip.
+    // saved_reg: a register the call uses for a value, whose own value is pushed below ret_rip and popped by finish_rip.
+    // Before the call it gets the low 64 bits of xmm register saved_from_xmm (-1: nothing). Without one, finish_rip has
+    // to return with ret 8
+    u64 finish_rip = 0;
+    int saved_reg = -1;
+    int saved_from_xmm = -1;
+    // x86Sim: guest registers to store first: {guest, host register} bytes, guest register 0 being at r15 + state_reg0
+    const u8* state_stores = nullptr;
+    size_t state_store_count = 0;
+    s64 state_reg0 = 0;
 };
 #elif defined(MCL_ARCHITECTURE_ARM64)
 struct FakeCall {

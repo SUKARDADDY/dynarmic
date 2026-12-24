@@ -477,6 +477,22 @@ U32U64 IREmitter::CountLeadingZeros(const U32U64& a) {
     return Inst<U64>(Opcode::CountLeadingZeros64, a);
 }
 
+U32U64 IREmitter::CountTrailingZeros(const U32U64& a) {
+    if (a.GetType() == IR::Type::U32) {
+        return Inst<U32>(Opcode::CountTrailingZeros32, a);
+    }
+
+    return Inst<U64>(Opcode::CountTrailingZeros64, a);
+}
+
+U32U64 IREmitter::ReverseBits(const U32U64& a) {
+    if (a.GetType() == IR::Type::U32) {
+        return Inst<U32>(Opcode::ReverseBits32, a);
+    }
+
+    return Inst<U64>(Opcode::ReverseBits64, a);
+}
+
 U32U64 IREmitter::ExtractRegister(const U32U64& a, const U32U64& b, const U8& lsb) {
     if (a.GetType() == IR::Type::U32) {
         return Inst<U32>(Opcode::ExtractRegister32, a, b, lsb);
@@ -1291,6 +1307,9 @@ U128 IREmitter::VectorLessUnsigned(size_t esize, const U128& a, const U128& b) {
 }
 
 U128 IREmitter::VectorLogicalShiftLeft(size_t esize, const U128& a, u8 shift_amount) {
+    if (shift_amount == 0) {  // (SXTL, UXTL)
+        return a;
+    }
     switch (esize) {
     case 8:
         return Inst<U128>(Opcode::VectorLogicalShiftLeft8, a, Imm8(shift_amount));

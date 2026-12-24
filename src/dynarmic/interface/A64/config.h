@@ -230,7 +230,8 @@ struct UserConfig {
     std::uint32_t dczid_el0 = 4;
 
     /// Pointer to where TPIDRRO_EL0 is stored. This pointer will be inserted into
-    /// emitted code.
+    /// emitted code. x86Sim: with shared_translations it is read when Run() or Step() starts, and the guest sees that
+    /// value until it returns: the embedder must not change it from a callback.
     const std::uint64_t* tpidrro_el0 = nullptr;
 
     /// Pointer to where TPIDR_EL0 is stored. This pointer will be inserted into
@@ -356,11 +357,11 @@ struct UserConfig {
     /// The embedder guarantees the code there is the same in every process (the libsystem stub dylibs).
     std::uint64_t persist_svc_lo = 0, persist_svc_hi = 0;
 
-    /// x86Sim Perf 14: guest registers kept in host r12, r13, r14, rbp across blocks (0-30: Xn, 31: SP, 32: NZCV;
-    /// -1: none).
+    /// x86Sim Perf 14: guest registers kept in host registers across blocks (0-30: Xn, 31: SP, 32: NZCV; -1: none).
+    /// Entry i is in backend/x64/a64_emit_x64.h's kPinnedHosts[i].
     /// Stored to / loaded from the JitState around everything that reads guest registers from C++ (svc, exceptions,
     /// the interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
-    std::array<std::int8_t, 4> pinned_regs{-1, -1, -1, -1};
+    std::array<std::int8_t, 10> pinned_regs{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).

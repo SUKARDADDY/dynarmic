@@ -172,6 +172,7 @@ bool Inst::ReadsFromCPSR() const {
     case Opcode::A64GetCFlag:
     case Opcode::A64GetNZCVRaw:
     case Opcode::A64SideExitIf:  // x86Sim: its condition is on the stored NZCV
+    case Opcode::A64SetNZCVIf:
     case Opcode::ConditionalSelect32:
     case Opcode::ConditionalSelect64:
     case Opcode::ConditionalSelectNZCV:
@@ -196,6 +197,7 @@ bool Inst::WritesToCPSR() const {
     case Opcode::A32UpdateUpperLocationDescriptor:
     case Opcode::A64SetNZCVRaw:
     case Opcode::A64SetNZCV:
+    case Opcode::A64SetNZCVIf:
         return true;
 
     default:
@@ -573,6 +575,9 @@ bool Inst::IsSetCheckBitOperation() const {
 
 bool Inst::MayHaveSideEffects() const {
     return op == Opcode::PushRSB
+        || op == Opcode::A64PushReturn
+        || op == Opcode::A64PopReturn
+        || op == Opcode::A64StubGuard
         || op == Opcode::CallHostFunction
         || op == Opcode::A64SideExitIf
         || op == Opcode::A64SideExitIfBit
