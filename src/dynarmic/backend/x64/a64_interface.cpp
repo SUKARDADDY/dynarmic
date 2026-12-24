@@ -133,6 +133,22 @@ struct Jit::SharedCode final {
     // Bumped under mutex() on every shared Invalidate/Clear so a thread that translated IR
     // without the lock can detect a concurrent invalidation and discard that IR.
     u64 invalidate_gen = 0;
+    // The last invalidated ranges (under the mutex): code translated while it was rewritten is not registered. invalidate_gen
+    // can't tell, it only counts invalidations that found a block.
+    u64 invalidations = 0;
+    std::array<std::pair<u64, u64>, 64> invalidated{};  // first and last byte
+    bool InvalidatedSince(u64 since, u64 first, u64 last) const {
+        if (invalidations - since > invalidated.size()) {
+            return true;
+        }
+        for (u64 i = since; i < invalidations; i++) {
+            const auto& [lo, hi] = invalidated[i % invalidated.size()];
+            if (lo <= last && first <= hi) {
+                return true;
+            }
+        }
+        return false;
+    }
     // x86Sim: tiered translation (UserConfig::interpret_threshold): the stub GetBlock hands out for a cold block
     std::atomic<CodePtr> interp_stub{nullptr};
 };
@@ -396,6 +412,7 @@ public:
             // actually unlinked. JavaScriptCore calls sys_icache_invalidate for every code write and patch (thousands
             // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
             // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
+            shared->invalidated[shared->invalidations++ % shared->invalidated.size()] = {start_address, end_address};
             if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
                 ++shared->invalidate_gen;
             }
@@ -789,6 +806,7 @@ private:
                 return block->entrypoint;
             }
             const u64 gen_at_miss = conf.shared_translations ? shared->invalidate_gen : 0;
+            const u64 invalidations_at_miss = shared->invalidations;
             if (conf.shared_translations) {
                 lock.unlock();
             }
@@ -870,7 +888,8 @@ private:
                 } else {
                     lock.lock();
                 }
-                if (shared->invalidate_gen != gen_at_miss) {
+                if (shared->invalidate_gen != gen_at_miss ||
+                    shared->InvalidatedSince(invalidations_at_miss, A64::LocationDescriptor{ir_block.Location()}.PC(), A64::LocationDescriptor{ir_block.EndLocation()}.PC() - 1)) {
                     // Memory may have changed; another thread may already have a valid block.
                     lock.unlock();
                     continue;
