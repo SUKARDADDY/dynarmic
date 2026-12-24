@@ -52,12 +52,14 @@ public:
         u16 cb;
     };
     static_assert(sizeof(StaticEntry) == 8);
-    void SetStatic(u64 sbase, const StaticEntry* e, size_t n, std::vector<u64> cbs) {
+    // cbs stays where it is (in that file, or in static_own)
+    void SetStatic(u64 sbase, const StaticEntry* e, size_t n, const u64* cbs) {
         static_base = sbase;
         static_entries = e;
         static_n = n;
-        static_callbacks = std::move(cbs);
+        static_callbacks = cbs;
     }
+    std::vector<u64> static_own;
     template<typename F>
     void ForEachStatic(F&& f) const {
         for (size_t i = 0; i < static_n; i++) {
@@ -153,7 +155,7 @@ private:
     u64 static_base = 0;
     const StaticEntry* static_entries = nullptr;
     size_t static_n = 0;
-    std::vector<u64> static_callbacks;
+    const u64* static_callbacks = nullptr;
     size_t sorted = 0;
     std::vector<Entry, MetaAlloc<Entry, kMetaFastmem>> entries;
     tsl::robin_map<u64, FastmemPatchInfo> overflow;

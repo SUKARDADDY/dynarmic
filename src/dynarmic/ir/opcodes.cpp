@@ -5,9 +5,12 @@
 
 #include "dynarmic/ir/opcodes.h"
 
+#include <algorithm>
 #include <array>
-#include <vector>
+#include <cstring>
+#include <initializer_list>
 
+#include <mcl/assert.hpp>
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/ir/type.h"
@@ -18,11 +21,18 @@ namespace Dynarmic::IR {
 
 namespace OpcodeInfo {
 
+// x86Sim: made by the compiler, without pointers: with a vector per opcode every process built 53 KB of it at its start
 struct Meta {
-    const char* name;
     Type type;
-    std::vector<Type> arg_types;
+    u32 num_args;
+    std::array<Type, 6> arg_types;
 };
+
+consteval Meta MakeMeta(Type type, std::initializer_list<Type> arg_types) {
+    Meta meta{type, static_cast<u32>(arg_types.size()), {}};
+    std::copy(arg_types.begin(), arg_types.end(), meta.arg_types.begin());
+    return meta;
+}
 
 constexpr Type Void = Type::Void;
 constexpr Type A32Reg = Type::A32Reg;
@@ -42,15 +52,26 @@ constexpr Type Cond = Type::Cond;
 constexpr Type Table = Type::Table;
 constexpr Type AccType = Type::AccType;
 
-static const std::array opcode_info{
-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+static constexpr std::array opcode_info{
+#define OPCODE(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
+#define A32OPC(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
+#define A64OPC(name, type, ...) MakeMeta(type, {__VA_ARGS__}),
 #include "./opcodes.inc"
 #undef OPCODE
 #undef A32OPC
 #undef A64OPC
 };
+
+// The names, one behind the other
+static constexpr char names[] =
+#define OPCODE(name, type, ...) #name "\0"
+#define A32OPC(name, type, ...) #name "\0"
+#define A64OPC(name, type, ...) #name "\0"
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+    ;
 
 }  // namespace OpcodeInfo
 
@@ -59,10 +80,10 @@ Type GetTypeOf(Opcode op) {
 }
 
 // x86Sim: a flat byte table (Inst::NumArgs runs for every argument loop while translating)
-static const auto num_args_of = [] {
+static constexpr auto num_args_of = [] {
     std::array<u8, OpcodeInfo::opcode_info.size()> n{};
     for (size_t i = 0; i < n.size(); i++)
-        n[i] = static_cast<u8>(OpcodeInfo::opcode_info[i].arg_types.size());
+        n[i] = static_cast<u8>(OpcodeInfo::opcode_info[i].num_args);
     return n;
 }();
 
@@ -71,11 +92,17 @@ size_t GetNumArgsOf(Opcode op) {
 }
 
 Type GetArgTypeOf(Opcode op, size_t arg_index) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
+    const auto& info = OpcodeInfo::opcode_info.at(static_cast<size_t>(op));
+    ASSERT(arg_index < info.num_args);
+    return info.arg_types[arg_index];
 }
 
 std::string GetNameOf(Opcode op) {
-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).name;
+    const char* name = OpcodeInfo::names;
+    for (size_t i = 0; i < static_cast<size_t>(op) && *name; i++) {
+        name += std::strlen(name) + 1;
+    }
+    return name;
 }
 
 }  // namespace Dynarmic::IR

@@ -145,6 +145,10 @@ std::vector<std::uint64_t> Jit::GetUsedImageDescriptors(SharedCode& shared, std:
     return shared.emitter.UsedImageDescriptors(lo, hi);
 }
 
+void Jit::ForgetUsedImageBlocks(SharedCode& shared) {
+    shared.emitter.ForgetUsedImageBlocks();
+}
+
 void Jit::SetCodeCacheAddress(std::uint64_t address) {
     Backend::X64::SetNextCodeCacheAddress(address);
 }
@@ -590,23 +594,14 @@ public:
         if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend) {
             return false;
         }
-        auto it = interp_counts.find(loc.Value());
-        if (it == interp_counts.end()) {
-            // x86Sim RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K, 12 MB of buckets
-            // per thread in SpringBoard). Past kInterpCountsMax, forget them: one that comes back runs in the
-            // interpreter up to interpret_threshold more times.
-            if (interp_counts.size() >= kInterpCountsMax) {
-                tsl::robin_map<u64, u32, PcHash>{}.swap(interp_counts);
-            }
-            it = interp_counts.insert({loc.Value(), 0}).first;
-        }
-        if (it.value() >= conf.interpret_threshold) {
+        u32& e = interp_counts.At(loc.Value());
+        if (InterpCounts::Count(e) >= std::min<size_t>(conf.interpret_threshold, InterpCounts::kMaxCount)) {
             if (translating) {
-                interp_counts.erase(it);
+                interp_counts.Drop(e);
             }
             return false;
         }
-        it.value()++;
+        e++;
         return true;
     }
     CodePtr InterpStub() {
@@ -651,7 +646,8 @@ public:
             insns_run = insns_run + n;
             const IR::LocationDescriptor next = GetCurrentLocation();
             if (r == InterpStop::Unsupported) {
-                interp_counts[next.Value()] = static_cast<u32>(conf.interpret_threshold);
+                u32& e = interp_counts.At(next.Value());
+                e = InterpCounts::Tag(e) | static_cast<u32>(std::min<size_t>(conf.interpret_threshold, InterpCounts::kMaxCount));
                 __atomic_fetch_add(&shared->stats.interp_unsupported, 1, __ATOMIC_RELAXED);
                 break;
             }
@@ -662,8 +658,62 @@ public:
         __atomic_fetch_add(&shared->stats.interp_blocks, blocks_run, __ATOMIC_RELAXED);
         __atomic_fetch_add(&shared->stats.interp_insns, insns_run, __ATOMIC_RELAXED);
     }
-    static constexpr size_t kInterpCountsMax = 64 * 1024;
-    tsl::robin_map<u64, u32, PcHash> interp_counts;  // x86Sim: WantInterpret
+    // x86Sim: how often this thread interpreted a block, for WantInterpret: 4 bytes each, 27 bits of the location's hash
+    // and the count, probed linearly, at most 3/4 full (as a robin_map 24-byte buckets, half of them empty at best, 13 MB
+    // on an idle phone). Two blocks with the same bits (about one new one in 50,000) share a count: one of them is translated
+    // a run or two early.
+    // RAM 14: blocks that ran once or twice stay here for good (a UI thread: ~500K). Past kMax, forget them: one that comes
+    // back runs in the interpreter up to interpret_threshold more times.
+    struct InterpCounts {
+        static constexpr u32 kMaxCount = 31;
+        static u32 Count(u32 e) { return e & kMaxCount; }
+        static u32 Tag(u32 e) { return e & ~kMaxCount; }
+        // The entry of a location, added with count 0 when it has none; valid until the next call
+        u32& At(u64 location) {
+            const u64 h = location * 0x9E3779B97F4A7C15ull;
+            const u32 tag = Tag(static_cast<u32>(h >> 32)) ? Tag(static_cast<u32>(h >> 32)) : kMaxCount + 1;
+            if (slots.empty()) {
+                slots.resize(256);
+            }
+            u32* e = Probe(slots, tag);
+            if (*e) {
+                return *e;
+            }
+            if (used >= kMax) {
+                std::vector<u32>(256).swap(slots);
+                used = 0;
+                e = Probe(slots, tag);
+            } else if ((used + 1) * 4 > slots.size() * 3) {
+                std::vector<u32> bigger(slots.size() * 2);
+                used = 0;
+                for (const u32 old : slots) {
+                    if (Count(old)) {  // not the dropped ones
+                        *Probe(bigger, Tag(old)) = old;
+                        used++;
+                    }
+                }
+                slots.swap(bigger);
+                e = Probe(slots, tag);
+            }
+            used++;
+            *e = tag;
+            return *e;
+        }
+        void Drop(u32& e) { e = Tag(e); }  // (the entry stays, so that others are found behind it)
+
+    private:
+        static constexpr size_t kMax = 64 * 1024;
+        static u32* Probe(std::vector<u32>& t, u32 tag) {
+            for (size_t i = (tag >> 5) * u64{0x9E3779B1u} >> 5 & (t.size() - 1);; i = (i + 1) & (t.size() - 1)) {
+                if (!t[i] || Tag(t[i]) == tag) {
+                    return &t[i];
+                }
+            }
+        }
+        std::vector<u32> slots;
+        size_t used = 0;
+    };
+    InterpCounts interp_counts;
     sigjmp_buf* interp_leave = nullptr;  // x86Sim: set while InterpretBlock runs on this Jit's innermost Run
     bool InInterpreter() const {
         return interp_leave != nullptr;

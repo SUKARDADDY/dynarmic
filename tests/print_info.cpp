@@ -48,7 +48,7 @@ const char* GetNameOfA32Instruction(u32 instruction) {
 
 const char* GetNameOfA64Instruction(u32 instruction) {
     if (auto decoder = A64::Decode<A64::TranslatorVisitor>(instruction)) {
-        return decoder->get().GetName();
+        return decoder->GetName();
     }
     return "<null>";
 }

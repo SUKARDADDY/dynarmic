@@ -71,6 +71,9 @@ public:
     /// x86Sim RAM 2 (JIT): descriptors of the AOT image's blocks this process has run (registered on lookup), guest PC
     /// in [lo, hi): with GetDynamicDescriptors, everything the process used (the .live training file's aging).
     static std::vector<std::uint64_t> GetUsedImageDescriptors(SharedCode& shared, std::uint64_t lo, std::uint64_t hi);
+    /// x86Sim: the used blocks were taken note of: only those used from here on count (a bit per used block, scattered over
+    /// ~1.5 MB: 0.2 to 1 MB per process)
+    static void ForgetUsedImageBlocks(SharedCode& shared);
     /// x86Sim: host memory held by the shared emitter's maps (memlog; takes the shared lock).
     static std::string GetMemoryReport(SharedCode& shared);
     /// x86Sim: dump translated blocks whose guest PC is in [cache_lo, cache_hi) to path.
