@@ -10,6 +10,7 @@
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/backend/x64/nzcv_util.h"
+#include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 
 namespace Dynarmic::Backend::X64 {
@@ -95,15 +96,19 @@ struct A64JitState {
     // shared by two threads, and without the lock one thread's STXR could compare against the other's LDXR value)
     alignas(16) std::uint64_t own_excl_value[2]{};
     std::uint64_t own_excl_address = 0;
-    // x86Sim Speed 25: return stack buffer under shared translations. Another thread's Invalidate/ClearCache bumps
-    // the shared invalidate_gen (*invalidate_gen_ptr); a pop whose rsb_gen differs drops this thread's entries and
-    // takes the FastDispatch path, so a stale code pointer is never jumped to (the same check-then-jump window as a
-    // FastDispatch entry).
-    const volatile std::uint64_t* invalidate_gen_ptr = nullptr;
-    std::uint64_t rsb_gen = 0;
     // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
     // that block code inlines (shared image code cannot embed it)
     std::uint32_t fd_mask = 0;
+
+    // x86Sim shared translations: guest calls and returns are host calls and returns
+    // (A64EmitX64::EmitCallTerminal). rsp of the running RunCode with no guest call on it, and how far calls may push it
+    std::uint64_t call_stack_base = 0;
+    std::uint64_t call_stack_limit = 0;
+    // ... and what StackLayout holds otherwise: rsp moves with the guest's calls
+    struct alignas(16) Spill {
+        std::array<std::array<u64, 2>, SpillCount> slot;
+        bool check_bit;
+    } spill{};
 };
 
 #ifdef _MSC_VER

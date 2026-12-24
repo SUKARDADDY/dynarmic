@@ -362,6 +362,10 @@ struct UserConfig {
     /// the interpreter, memory fallbacks, every exit to the dispatcher's caller) and loaded on RunCode entry.
     std::array<std::int8_t, 4> pinned_regs{-1, -1, -1, -1};
 
+    /// x86Sim: indirect calls, and returns of functions that restore a frame, leave NZCV undefined (the procedure call
+    /// standard), so a compare before one need not store it. With shared_translations.
+    bool flags_undefined_across_calls = true;
+
     /// x86Sim Perf 9: when false, a LinkBlock to a higher PC than its block's start does not check halt_reason (the
     /// backward links of every cycle still do).
     bool halt_check_all_links = false;

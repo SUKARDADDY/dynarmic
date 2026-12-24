@@ -78,6 +78,7 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
                 }
             }
         },
+        conf.shared_translations,
     };
 }
 
@@ -299,17 +300,6 @@ public:
         if (!nested) {
             PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
         }
-        // Shared IC invalidate unlinks blocks but does not touch per-thread RSB. Drop stale return
-        // predictions whenever we observe a newer invalidate_gen (monotonic, lock-free read).
-        if (conf.shared_translations && shared) {
-            const u64 gen = shared->invalidate_gen;
-            if (gen != rsb_invalidate_gen) {
-                rsb_invalidate_gen = gen;
-                jit_state.ResetRSB();
-            }
-            jit_state.invalidate_gen_ptr = &shared->invalidate_gen;
-            jit_state.rsb_gen = rsb_invalidate_gen;
-        }
         jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
         is_executing = true;
@@ -330,16 +320,27 @@ public:
 
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
-            if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
-                jit_state.rsb_ptr = new_rsb_ptr;
-                return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+            if (!conf.shared_translations) {
+                const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSBPtrMask;
+                if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
+                    jit_state.rsb_ptr = new_rsb_ptr;
+                    return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+                }
             }
 
             return GetCurrentBlock();
         }();
 
+        // x86Sim shared translations: a nested run (a guest signal handler) may start in the middle of a block of the outer one
+        A64JitState::Spill outer_spill;
+        const bool keep_spill = nested && conf.shared_translations;
+        if (keep_spill) {
+            outer_spill = jit_state.spill;
+        }
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
+        if (keep_spill) {
+            jit_state.spill = outer_spill;
+        }
 
         if (!nested) {
             PerformRequestedCacheInvalidation(hr);
@@ -377,6 +378,7 @@ public:
             // every thread for seconds and surfaces as BKS/XPC assert failures.
             std::unique_lock lock{shared->mutex()};
             ++shared->invalidate_gen;
+            emitter.UnlinkAll();
             emitter.ClearCache();
             return;
         }
@@ -418,6 +420,9 @@ public:
 
     void HaltExecution(HaltReason hr) {
         Atomic::Or(&jit_state.halt_reason, static_cast<u32>(hr));
+        // x86Sim shared translations: calls check only their room on the stack; without any they look at halt_reason
+        // (terminal_handler_call_check). After it: whoever sets the limit reads halt_reason next.
+        __atomic_store_n(&jit_state.call_stack_limit, ~u64(0), __ATOMIC_SEQ_CST);
     }
 
     void ClearHalt(HaltReason hr) {
@@ -943,7 +948,6 @@ private:
 
     bool is_executing = false;
     size_t run_depth = 0;
-    u64 rsb_invalidate_gen = 0;  // last shared->invalidate_gen we ResetRSB'd for
 
     // x86Sim Perf 1: a small direct-mapped cache in front of FastDispatchProbe, one per Jit (= per guest thread, so
     // no locking). GetBlock runs on every re-entry from the run loop (each native call returns through it) and on the

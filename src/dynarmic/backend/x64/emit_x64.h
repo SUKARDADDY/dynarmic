@@ -56,6 +56,11 @@ using VectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T>>
 template<typename T>
 using HalfVectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof<T> / 2>;
 
+// x86Sim: what the host flags hold of the guest's: its NZCV with C as CF (Perf 21), those of a host sub (CF is the
+// borrow), or those of a host ucomis of a and b or of b and a, for a guest compare of a and b
+enum class HostFlags : u8 { Arm, Sub, FpAB, FpBA };
+constexpr int kFpEqual = 16, kFpNotEqual = 17;  // see EmitX64::HostCC
+
 struct EmitContext {
     EmitContext(RegAlloc& reg_alloc, IR::Block& block);
     virtual ~EmitContext();
@@ -70,6 +75,18 @@ struct EmitContext {
     IR::Block& block;
 
     std::vector<std::function<void()>> deferred_emits;
+
+    // x86Sim: instructions that set the guest's flags in the host flags only, as nothing reads them once those are gone
+    // (A64EmitX64::FindUnreadFlags): GetNZCVFromOp or FPCompare, and the SetNZCV after it
+    std::vector<std::pair<const IR::Inst*, HostFlags>> flags_only;
+    std::optional<HostFlags> FlagsOnly(const IR::Inst* i) const {
+        for (const auto& [f, kind] : flags_only) {
+            if (f == i) {
+                return kind;
+            }
+        }
+        return std::nullopt;
+    }
 
     // x86Sim: Add64(base, imm) values only used as the address of plain fastmem loads / stores, and their imm. The
     // add emits nothing (its value is base's register) and each access is [base + imm] (A64EmitX64::FoldAddresses).
@@ -192,6 +209,8 @@ protected:
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
     Xbyak::Label EmitCond(IR::Cond cond);
+    // x86Sim: brings cond into the host flags where it is not there yet; the condition code that answers it (HostCC)
+    int EmitHostCond(IR::Cond cond);
     BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
     void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
     // x86Sim Perf 14: the guest NZCV (x64 flag layout) kept in a host register (UserConfig::pinned_regs entry 32)
@@ -206,10 +225,10 @@ protected:
     // x86Sim: the IsZero / TestBit being emitted only feeds the SetCheckBit right after it, which is the block's last
     // instruction before a CheckBit terminal: it sets the host flag only (no setcc), and that SetCheckBit stores nothing
     bool check_bit_flag_only = false;
-    // x86Sim: whether the host flags as Perf 21 leaves them (C not inverted) answer cond directly (not HI / LS)
-    static bool HostFlagsCover(IR::Cond cond) {
-        return cond != IR::Cond::HI && cond != IR::Cond::LS;
-    }
+    HostFlags host_flags_kind = HostFlags::Arm;
+    // x86Sim: the host condition code that answers cond from the host flags, -1: none. 16 and 17: equal (e and np) and
+    // not equal (ne or p) after a ucomis.
+    static int HostCC(IR::Cond cond, HostFlags kind);
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 
@@ -229,7 +248,7 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3 };
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4 };  // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -244,11 +263,14 @@ protected:
             heads.max_load_factor(0.9f);
             decltype(sites){}.swap(sites);
             decltype(next){}.swap(next);
+            decltype(stubs){}.swap(stubs);
         }
-        void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site) {
+        // stub: REL32: where the unlinked site goes, from the site
+        void Add(const IR::LocationDescriptor& target, PatchInformation::Kind kind, CodePtr site, s32 stub = 0) {
             u32& head = heads[target.Value()];
-            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 62));
+            sites.push_back(reinterpret_cast<u64>(site) | (static_cast<u64>(kind) << 61));
             next.push_back(head);
+            stubs.push_back(stub);
             head = static_cast<u32>(sites.size());
         }
         bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
@@ -256,14 +278,14 @@ protected:
         void ForEachSite(const IR::LocationDescriptor& target, F&& f) const {
             const auto it = heads.find(target.Value());
             for (u32 i = it == heads.end() ? 0 : it->second; i; i = next[i - 1]) {
-                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 62), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(3) << 62)));
+                f(static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
             }
         }
         template<typename F>
         void ForEach(F&& f) const {
             for (const auto& [target, head] : heads) {
                 for (u32 i = head; i; i = next[i - 1]) {
-                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 62), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(3) << 62)));
+                    f(target, static_cast<PatchInformation::Kind>(sites[i - 1] >> 61), reinterpret_cast<CodePtr>(sites[i - 1] & ~(u64(7) << 61)), stubs[i - 1]);
                 }
             }
         }
@@ -271,6 +293,7 @@ protected:
             heads.clear();
             sites.clear();
             next.clear();
+            stubs.clear();
         }
         size_t size() const { return heads.size(); }
         size_t MemoryBytes() const { return heads.bucket_count() * 24 + sites.capacity() * 8 + next.capacity() * 4; }
@@ -279,12 +302,9 @@ protected:
         tsl::robin_map<u64, u32, PcHash, std::equal_to<u64>, MetaAlloc<std::pair<u64, u32>, kMetaLinks>> heads;
         std::vector<u64, MetaAlloc<u64, kMetaLinks>> sites;
         std::vector<u32, MetaAlloc<u32, kMetaLinks>> next;
+        std::vector<s32, MetaAlloc<s32, kMetaLinks>> stubs;
     };
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    // x86Sim: shared translations. Patch sites are aligned so a link/unlink is one atomic 8-byte store (other threads
-    // may be executing the site); `patching` tells EmitPatch* whether it rewrites an existing site.
-    bool atomic_patch_sites = false;
-    bool patching = false;
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
@@ -384,7 +404,9 @@ protected:
         struct Link {
             u64 target;
             u32 site_off;
-            u32 kind;  // PatchInformation::Kind (JG/JZ/JMP)
+            u32 kind_stub;  // PatchInformation::Kind, and from bit 8 a REL32 site's stub
+            PatchInformation::Kind Kind() const { return static_cast<PatchInformation::Kind>(kind_stub & 0xFF); }
+            s32 Stub() const { return static_cast<s32>(kind_stub) >> 8; }
         };
         bool active = false;
         u8* code_begin = nullptr;
@@ -451,7 +473,9 @@ protected:
     } static_image;
     // static sites of target_desc, relinked to target_code_ptr (nullptr: unlinked)
     void PatchStaticSites(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
+    void PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, s32 stub = 0);
+    // x86Sim: links a REL32 site, or sends it to its stub (nullptr, or out of reach)
+    static void WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub);
 };
 
 }  // namespace Dynarmic::Backend::X64
