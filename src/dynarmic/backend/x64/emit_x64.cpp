@@ -215,7 +215,14 @@ void EmitX64::StaticImage::Reset() {
     *this = StaticImage{};
 }
 
-void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, u32 stub, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+    if (kind == PatchInformation::FALL) {
+        return;
+    }
+    if (kind == PatchInformation::CALL || (atomic_patch_sites && kind != PatchInformation::MOV_RCX)) {
+        PatchLink(kind, location, stub, target_desc, target_code_ptr);
+        return;
+    }
     code.SetCodePtr(location);
     switch (kind) {
     case PatchInformation::JG:
@@ -230,11 +237,9 @@ void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR:
     case PatchInformation::MOV_RCX:
         EmitPatchMovRcx(target_code_ptr);
         break;
-    case PatchInformation::JCC:
-        EmitPatchJcc(target_desc, target_code_ptr);
-        break;
+    case PatchInformation::JCC:  // (shared translations only)
     case PatchInformation::CALL:
-        EmitPatchCall(target_code_ptr);
+    case PatchInformation::FALL:
         break;
     }
 }
@@ -249,7 +254,7 @@ void EmitX64::PatchStaticSites(const IR::LocationDescriptor& target_desc, CodePt
     }
     const auto [lo, hi] = static_image.Sites(target_desc.Value());
     for (const auto* l = lo; l != hi; l++) {
-        PatchSite(static_cast<PatchInformation::Kind>(l->kind), static_image.code_begin + l->site_off, target_desc, target_code_ptr);
+        PatchSite(static_cast<PatchInformation::Kind>(l->kind & 0xFF), static_image.code_begin + l->site_off, l->kind >> 8, target_desc, target_code_ptr);
     }
 }
 
@@ -685,8 +690,8 @@ void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_co
     const CodePtr save_code_ptr = code.getCurr();
     patching = true;
 
-    patch_information.ForEachSite(target_desc, [&](PatchInformation::Kind kind, CodePtr location) {
-        PatchSite(kind, location, target_desc, target_code_ptr);
+    patch_information.ForEachSite(target_desc, [&](PatchInformation::Kind kind, CodePtr location, u32 stub) {
+        PatchSite(kind, location, stub, target_desc, target_code_ptr);
     });
     if (static_image.active) {
         PatchStaticSites(target_desc, target_code_ptr);
@@ -706,12 +711,34 @@ void EmitX64::ClearCache() {
     block_descriptors.clear();
     lf_map.Clear();
     patch_information.clear();
+    falls.clear();
     static_image.active = false;  // its maps stay: another thread may be looking in them
 
     PerfMapClear();
 }
 
-void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& locations) {
+tsl::robin_set<IR::LocationDescriptor> EmitX64::InvalidateBasicBlocks(tsl::robin_set<IR::LocationDescriptor> locations) {
+    // A thread in such a block still runs on into the old code, as one in the old code goes on to its end: it sees the new
+    // code from its next context synchronization on, which goes through the dispatcher
+    std::vector<IR::LocationDescriptor> work(locations.begin(), locations.end());
+    const auto add = [&](const StaticImage::Link& l) {
+        if (const IR::LocationDescriptor from{l.From()}; (l.kind & 0xFF) == PatchInformation::FALL && locations.insert(from).second) {
+            work.push_back(from);
+        }
+    };
+    for (size_t i = 0; i < work.size(); i++) {
+        const u64 target = work[i].Value();
+        if (static_image.active) {
+            const auto [lo, hi] = static_image.Sites(target);
+            std::for_each(lo, hi, add);
+        }
+        for (const auto& l : falls) {
+            if (l.target == target) {
+                add(l);
+            }
+        }
+    }
+
     code.EnableWriting();
     SCOPE_EXIT {
         code.DisableWriting();
@@ -738,6 +765,7 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
             block_descriptors.erase(it);
         }
     }
+    return locations;
 }
 
 }  // namespace Dynarmic::Backend::X64

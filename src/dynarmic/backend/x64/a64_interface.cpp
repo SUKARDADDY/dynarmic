@@ -286,12 +286,14 @@ public:
         GetBlock(IR::LocationDescriptor{location_descriptor});
         pretranslating = false;
     }
-    bool PretranslateCollect(u64 location_descriptor, std::vector<u64>& successors) {
+    bool PretranslateCollect(u64 location_descriptor, std::vector<u64>& successors, u64 following) {
         const u64 before = shared ? shared->stats.blocks : 0;
         emitter.aot_successors = &successors;
+        emitter.following = following;
         pretranslating = true;
         GetBlock(IR::LocationDescriptor{location_descriptor});
         pretranslating = false;
+        emitter.following = 0;
         emitter.aot_successors = nullptr;
         return !shared || shared->stats.blocks != before;
     }
@@ -1107,8 +1109,8 @@ void Jit::Pretranslate(std::uint64_t location_descriptor) {
     impl->Pretranslate(location_descriptor);
 }
 
-bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors) {
-    return impl->PretranslateCollect(location_descriptor, successors);
+bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std::uint64_t>& successors, std::uint64_t following) {
+    return impl->PretranslateCollect(location_descriptor, successors, following);
 }
 
 void Jit::BeginChunk(SharedCode& shared, std::uint64_t code_off) {
