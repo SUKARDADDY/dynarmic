@@ -424,7 +424,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
 
         if (op == IR::Opcode::ZeroExtendWordToLong && inst->UseCount() == 1) {
             const auto next = std::next(iter);
-            if (next != block.end() && next->GetOpcode() == IR::Opcode::TestBit && next->GetArg(1).GetU8() < 32) {
+            if (next != block.end() && next->GetOpcode() == IR::Opcode::TestBit && !next->GetArg(0).IsImmediate() && next->GetArg(0).GetInst() == inst && next->GetArg(1).GetU8() < 32) {
                 ctx.tested_word = inst;
             }
         }
@@ -617,10 +617,11 @@ std::optional<HostLoc> A64EmitX64::ResultHint(IR::Block& block, IR::Block::itera
 
 // Lets `block` start where the final jump of the block emitted right before it is, when that jump goes to it. What makes the
 // image forget blocks when guest code changes (InvalidateCacheRanges) takes every block that starts up to kCachedBlockReach
-// before the change: all blocks that run into each other have to lie within that, in ascending order.
+// before the change: all blocks that run into each other have to lie within that, in ascending order. Not after a call: what
+// it calls may change the guest code after it, and only a jump there can be unlinked for the return.
 bool A64EmitX64::JoinFinalJump(const IR::Block& block) {
     const u64 pc = A64::LocationDescriptor{block.Location()}.PC();
-    if (!aot_successors || !final_jump || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>() || final_jump->start[-1] == 0xCC ||
+    if (!aot_successors || !final_jump || final_jump->after_call || final_jump->target != block.Location() || final_jump->site + 5 != code.getCurr<const u8*>() || final_jump->start[-1] == 0xCC ||
         pc <= A64::LocationDescriptor{final_jump->block}.PC() || A64::LocationDescriptor{block.EndLocation()}.PC() - final_jump->chain_pc > kCachedBlockReach) {
         return false;
     }
@@ -2284,6 +2285,12 @@ void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
+    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {  // threads may be in the handler that fills it, as in Unpatch
+        const u64 empty = NextNearEmpty();
+        for (size_t i = 0; i < kNearEntries; i++) {
+            __atomic_store_n(&fast_dispatch_table.near[i], empty, __ATOMIC_RELEASE);
+        }
+    }
     fastmem_patch_info.clear();
     fastmem_recompile_markers.clear();
     reloc_entries.clear();
@@ -2596,6 +2603,12 @@ void A64EmitX64::GenTerminalHandlers() {
             // Entries are read and written as one aligned 16-byte access (atomic on AVX-capable x86): another
             // thread may be replacing the entry. xmm0/xmm1 are dead between blocks.
             Xbyak::Label shared_miss;
+            code.mov(rdi, reinterpret_cast<u64>(fast_dispatch_table.near));
+            code.mov(ecx, ebx);
+            code.shr(ecx, 1);
+            code.and_(ecx, static_cast<u32>((kNearEntries - 1) * sizeof(u64)));
+            code.add(rcx, rdi);
+            code.mov(r8, qword[rcx]);  // before the large table's entry, see below
             code.movdqa(xmm0, xword[rdx]);
             code.movq(rax, xmm0);
             code.not_(rax);
@@ -2603,31 +2616,25 @@ void A64EmitX64::GenTerminalHandlers() {
             code.jne(shared_miss);
             code.pextrq(rax, xmm0, 1);
             // The entry goes to the small table too. Another thread may be invalidating the block: it clears this table's
-            // entry first, then the small one's (Unpatch), so after the store (a full barrier) a changed entry here means
-            // the small one may have come too late.
+            // entry first, then the small one's, with a value that was never there (Unpatch). So if the block was still
+            // here, the small entry read before that is still there only if nobody invalidated the block since.
             Xbyak::Label go;
-            code.mov(rcx, rbx);
-            code.shr(rcx, 34);
+            code.mov(r10, rax);
+            code.mov(r9, rbx);
+            code.shr(r9, 34);
             code.jnz(go);
-            code.mov(rsi, reinterpret_cast<u64>(fast_dispatch_table.near));
-            code.mov(rdi, rsi);
             code.sub(rdi, rax);
-            code.mov(rcx, rdi);
-            code.shr(rcx, 32);
+            code.mov(r9, rdi);
+            code.shr(r9, 32);
             code.jnz(go);  // code above the table or more than 4 GB below
             code.shl(rdi, 32);
-            code.mov(rcx, rbx);
-            code.shr(rcx, 2);
-            code.or_(rdi, rcx);
-            code.shr(ebx, 1);
-            code.and_(ebx, static_cast<u32>((kNearEntries - 1) * sizeof(u64)));
-            code.xchg(qword[rsi + rbx], rdi);
-            code.pxor(xmm0, xword[rdx]);
-            code.ptest(xmm0, xmm0);
-            code.jz(go);
-            code.mov(qword[rsi + rbx], 0);
+            code.shr(rbx, 2);
+            code.or_(rdi, rbx);
+            code.mov(rax, r8);
+            code.lock();
+            code.cmpxchg(qword[rcx], rdi);
             code.L(go);
-            code.jmp(rax);
+            code.jmp(r10);
             code.L(shared_miss);
             if (!GetBlockFillsFastDispatch()) {
                 code.push(rdx);  // Perf 14: rdx (the entry) is caller-saved; rbp is a pinned guest register
@@ -3416,6 +3423,9 @@ bool A64EmitX64::IsForward(const IR::Term::LinkBlock& link, IR::LocationDescript
 void A64EmitX64::EmitCallReturnSite(IR::LocationDescriptor next) {
     code.pop(rcx);  // the guest return address
     EmitTerminalImpl(IR::Term::LinkBlockFast{next}, next, false);
+    if (final_jump) {
+        final_jump->after_call = true;
+    }
 }
 
 // The rarely run code of a block, from the first of its link stubs (or a later one) to its end: what Emit's terminal_links
@@ -3458,7 +3468,7 @@ void A64EmitX64::EmitRel32Link(int op, IR::LocationDescriptor target) {
     const CodePtr site = code.getCurr();
     code.dd(0);
     if (op == kJmp) {
-        final_jump = FinalJump{emitting, target, start, static_cast<const u8*>(site), 0, 0};
+        final_jump = FinalJump{emitting, target, start, static_cast<const u8*>(site), 0, 0, false};
     }
     terminal_links.push_back([this, site, target] {
         const s32 stub = static_cast<s32>(code.getCurr<const u8*>() - reinterpret_cast<const u8*>(site));
@@ -4026,7 +4036,7 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
             entry = {};
         }
         // after the large table's entry, see there (GenTerminalHandlers); a location with another FPCR is in the large one only
-        __atomic_store_n(&fast_dispatch_table.near[(location.Value() >> 4) & (kNearEntries - 1)], u64(0), __ATOMIC_RELEASE);
+        __atomic_store_n(&fast_dispatch_table.near[(location.Value() >> 4) & (kNearEntries - 1)], NextNearEmpty(), __ATOMIC_RELEASE);
         code.EnableWriting();
     }
 }

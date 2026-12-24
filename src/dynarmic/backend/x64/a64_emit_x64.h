@@ -183,7 +183,7 @@ protected:
     // Before it a small table that the code of indirect jumps reads itself (EmitNearDispatchProbe): what cost most in an
     // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC / 4
     // (PCs below 16 GB: the dyld cache and what is placed around it) and, in the upper half, how far the code is below
-    // the table; 0: empty. The index is PC / 16: functions next to each other share a cache line.
+    // the table; that half 0: empty. The index is PC / 16: functions next to each other share a cache line.
     static constexpr size_t kNearEntries = 16384;
     struct FastDispatchStorage {
         explicit FastDispatchStorage(BlockOfCode& code);
@@ -193,6 +193,9 @@ protected:
         size_t size;
         u64* near;
     } fast_dispatch_table{code};
+    // An empty entry, a new one each time (GenTerminalHandlers): below 4 GB / 4, where no guest code is. Under the lock
+    u64 NextNearEmpty() { return near_empty = (near_empty + 1) & 0x3FFF'FFFF; }
+    u32 near_empty = 0;
     void ClearFastDispatchTable();
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
     static size_t GuestRegOffset(int guest) {
@@ -262,6 +265,7 @@ protected:
         const u8* site;
         s32 stub;
         u64 chain_pc;   // the guest PC of the first of the blocks that run into each other up to this one
+        bool after_call;  // the return site of a call
     };
     std::optional<FinalJump> final_jump;
     IR::LocationDescriptor emitting{0};
