@@ -11,6 +11,7 @@
  *     --pin LIST     pinned guest registers (default 32,0,8 as libarm64jit; "none": no pinning)
  *     --disasm       print the host code of each case's blocks
  *     --shared       shared translations (as libarm64jit; default: a thread's own)
+ *     --image        translate every block ahead, in the order and layout of the AOT image builder (with --shared)
  *     --checked      fastmem with the inline address check (X86SIM_A64_MEMCHECK=1)
  *   dynarmic_x86sim_diff one FILE HEX...             write one sandbox case of these instructions
  *     --case N       only case N;  --from N: cases N and later;  --dump: print the final state instead of its hash
@@ -303,7 +304,7 @@ int Run(const char* path, int argc, char** argv) {
     bool dump = false;
     bool disasm = false;
     bool checked = false;
-    bool shared = false;
+    bool shared = false, image = false;
     std::array<s8, 4> pin{32, 0, 8, -1};
     for (int i = 0; i < argc; i++) {
         const std::string a = argv[i];
@@ -315,6 +316,8 @@ int Run(const char* path, int argc, char** argv) {
             from = std::strtoul(argv[++i], nullptr, 0);
         } else if (a == "--shared") {
             shared = true;
+        } else if (a == "--image") {
+            shared = image = true;
         } else if (a == "--checked") {
             checked = true;
         } else if (a == "--disasm") {
@@ -426,6 +429,14 @@ int Run(const char* path, int argc, char** argv) {
         jit.SetPstate(c.pstate);
         jit.SetFpcr(c.fpcr);
         jit.SetFpsr(0);
+        if (image) {
+            std::vector<u64> work{A64::LocationDescriptor{c.pc, FP::FPCR{c.fpcr}}.UniqueHash()};
+            for (size_t blocks = 0; !work.empty() && blocks < 64;) {
+                const u64 location = work.back();
+                work.pop_back();
+                blocks += jit.PretranslateCollect(location, work);
+            }
+        }
         tpidr = 0x1111;
         running = k;
         const HaltReason hr = jit.Run();

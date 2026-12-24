@@ -104,13 +104,17 @@ struct EmitContext {
         return 0;
     }
     // x86Sim: a U32 value whose producer writes a 32-bit register (so bits 32-63 of its host register are zero; spills
-    // and moves keep all 64 bits)
-    static bool IsZeroExtended32(const IR::Value& v) {
+    // and moves keep all 64 bits). A read of a pinned guest register is that register itself, upper half and all.
+    std::uint32_t pinned_guest_regs = 0;
+    // x86Sim: the ZeroExtendWordToLong whose only use is a TestBit of its low word: the word itself does
+    const IR::Inst* tested_word = nullptr;
+    bool IsZeroExtended32(const IR::Value& v) const {
         if (v.IsImmediate()) {
             return false;
         }
         switch (v.GetInst()->GetOpcode()) {
         case IR::Opcode::A64GetW:
+            return ((pinned_guest_regs >> static_cast<size_t>(v.GetInst()->GetArg(0).GetA64RegRef())) & 1) == 0;
         case IR::Opcode::A64ReadMemory8:
         case IR::Opcode::A64ReadMemory16:
         case IR::Opcode::A64ReadMemory32:
@@ -119,10 +123,23 @@ struct EmitContext {
         case IR::Opcode::And32:
         case IR::Opcode::Or32:
         case IR::Opcode::Eor32:
+        case IR::Opcode::AndNot32:
+        case IR::Opcode::Not32:
+        case IR::Opcode::Mul32:
+        case IR::Opcode::CountLeadingZeros32:
+        case IR::Opcode::MostSignificantWord:
+        case IR::Opcode::SignExtendByteToWord:
+        case IR::Opcode::SignExtendHalfToWord:
         case IR::Opcode::ConditionalSelect32:
         case IR::Opcode::ZeroExtendByteToWord:
         case IR::Opcode::ZeroExtendHalfToWord:
             return true;
+        case IR::Opcode::LogicalShiftLeft32:
+        case IR::Opcode::LogicalShiftRight32:
+        case IR::Opcode::ArithmeticShiftRight32: {
+            const IR::Value shift = v.GetInst()->GetArg(1);
+            return shift.IsImmediate() && shift.GetU8() != 0 && shift.GetU8() < 32;
+        }
         default:
             return false;
         }
@@ -248,7 +265,9 @@ protected:
     // x86Sim: one tagged vector instead of four std::vectors (96 B/value → 24 B).
     // With ~1M pending link targets that cut the robin_map bucket array ~224 MB → ~80 MB.
     struct PatchInformation {
-        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4 };  // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call
+        enum Kind : u8 { JG = 0, JZ = 1, JMP = 2, MOV_RCX = 3, REL32 = 4, JOINED = 5 };
+        // x86Sim: REL32 (shared translations): the site is the 4-byte displacement of a jump or call. JOINED (an image's blocks):
+        // nothing to patch: the block at the site runs into the target without a jump, and its rarely run code starts at the stub
     };
     // x86Sim (Speed 6): link sites per target as singly linked lists in one pool: a robin_map target -> head (index+1)
     // and 12 bytes per site (site pointer tagged with the kind in its top bits, next index). Was a robin_map of
@@ -272,6 +291,15 @@ protected:
             next.push_back(head);
             stubs.push_back(stub);
             head = static_cast<u32>(sites.size());
+        }
+        /// Takes back the last Add, which was for target.
+        void DropLast(const IR::LocationDescriptor& target) {
+            u32& head = heads[target.Value()];
+            ASSERT(head == sites.size());
+            head = next.back();
+            sites.pop_back();
+            next.pop_back();
+            stubs.pop_back();
         }
         bool count(const IR::LocationDescriptor& target) const { return heads.count(target.Value()) != 0; }
         template<typename F>

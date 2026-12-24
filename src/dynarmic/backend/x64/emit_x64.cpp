@@ -273,7 +273,7 @@ void EmitX64::WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub) {
     }
     const s32 rel32 = static_cast<s32>(reinterpret_cast<const u8*>(target_code_ptr) - end);
     s32* const at = reinterpret_cast<s32*>(reinterpret_cast<u64>(site));
-    ASSERT((reinterpret_cast<u64>(at) & 3) == 0);
+    ASSERT((reinterpret_cast<u64>(at) & 7) <= 4);  // within 8 aligned bytes: the store is atomic
     if (__atomic_load_n(at, __ATOMIC_RELAXED) != rel32) {  // no store when unchanged: an image's page stays shared
         __atomic_store_n(at, rel32, __ATOMIC_RELEASE);
     }
@@ -296,6 +296,8 @@ void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR:
         break;
     case PatchInformation::REL32:
         WriteRel32(location, target_code_ptr, stub);
+        break;
+    case PatchInformation::JOINED:
         break;
     }
 }
@@ -584,6 +586,11 @@ int EmitX64::EmitHostCond(IR::Cond cond) {
     if (host_flags_hold_nzcv) {
         if (const int cc = HostCC(cond, host_flags_kind); cc >= 0) {
             return cc;
+        }
+        if (host_flags_kind == HostFlags::Arm && (cond == IR::Cond::HI || cond == IR::Cond::LS)) {
+            code.cmc();
+            host_flags_hold_nzcv = false;
+            return HostCC(cond, HostFlags::Sub);
         }
     }
 

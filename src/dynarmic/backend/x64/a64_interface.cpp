@@ -316,7 +316,6 @@ public:
         if (!nested) {
             PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
         }
-        jit_state.fd_mask = emitter.FastDispatchMask();  // x86Sim Typing 1: the inline fast dispatch probes
 
         is_executing = true;
         ++run_depth;
