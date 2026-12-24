@@ -105,15 +105,15 @@ size_t A64EmitX64::NextFastDispatchEntries() {
 
 A64EmitX64::FastDispatchStorage::FastDispatchStorage(BlockOfCode& code) : size(g_fd_entries) {
     const size_t bytes = Bytes();
-    const u64 hint = (reinterpret_cast<u64>(code.getCode()) + code.GetTotalCodeSize() + 0x10000 + 0xFFFF) & ~u64(0xFFFF);
-    // Above the code even where the first place is taken (a code cache without a fixed address): the small table can only name
-    // code up to 4 GB below it, and without entries every indirect call takes the shared handler.
-    void* p = MAP_FAILED;
-    for (u64 at = hint; p == MAP_FAILED && at < hint + (u64(1) << 31); at += u64(4) << 20) {
-        p = mmap(reinterpret_cast<void*>(at), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    }
-    if (p == MAP_FAILED) {
-        p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT(bytes <= BlockOfCode::kRoomAfterCode);
+    void* p = code.RoomAfterCode();
+    mapped = p == nullptr;
+    if (mapped) {
+        const u64 hint = (reinterpret_cast<u64>(code.getCode()) + code.GetTotalCodeSize() + 0x10000 + 0xFFFF) & ~u64(0xFFFF);
+        p = mmap(reinterpret_cast<void*>(hint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) {
+            p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
     }
     ASSERT(p != MAP_FAILED);
     NameVma(p, bytes, "a64:fastdispatch");
@@ -121,7 +121,9 @@ A64EmitX64::FastDispatchStorage::FastDispatchStorage(BlockOfCode& code) : size(g
 }
 
 A64EmitX64::FastDispatchStorage::~FastDispatchStorage() {
-    munmap(near, Bytes());
+    if (mapped) {
+        munmap(near, Bytes());
+    }
 }
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
@@ -3386,9 +3388,8 @@ void A64EmitX64::EmitCallTerminal(const IR::Terminal& terminal, IR::LocationDesc
         terminal_cold.push_back([this, miss, back] {
             code.L(*miss);
             code.mov(qword[r15 + JSO(pc)], rax);
-            code.lea(rax, ptr[code.rip + *back]);
-            code.push(rax);
-            code.jmp(terminal_handler_fast_dispatch_hint);
+            code.call(terminal_handler_fast_dispatch_hint);  // a call here too: the host predicts returns by its calls
+            code.jmp(*back, code.T_NEAR);
         });
         return;
     }
@@ -3434,10 +3435,8 @@ std::pair<const u8*, const u8*> A64EmitX64::ColdCode(const u8* link_stub) {
     const u8* p = link_stub;
     while (*p != 0xCC) {  // int3
         const u32 w = p[0] | p[1] << 8 | p[2] << 16;
-        if (p[0] == 0xB8 || p[0] == 0xE9) {  // mov eax, imm32; jmp rel32
+        if (p[0] == 0xB8 || p[0] == 0xE8 || p[0] == 0xE9) {  // mov eax, imm32; call, jmp rel32
             p += 5;
-        } else if (p[0] == 0x50) {  // push rax
-            p += 1;
         } else if (p[0] == 0xEB) {  // jmp rel8: right behind the prelude
             p += 2;
         } else if ((w & 0xFFFF) == 0xB848) {  // mov rax, imm64

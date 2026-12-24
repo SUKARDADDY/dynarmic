@@ -192,6 +192,7 @@ protected:
         size_t Bytes() const { return kNearEntries * sizeof(u64) + size * sizeof(FastDispatchEntry); }
         size_t size;
         u64* near;
+        bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
     // An empty entry, a new one each time (GenTerminalHandlers): below 4 GB / 4, where no guest code is. Under the lock
     u64 NextNearEmpty() { return near_empty = (near_empty + 1) & 0x3FFF'FFFF; }

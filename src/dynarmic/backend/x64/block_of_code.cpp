@@ -153,7 +153,10 @@ public:
         if (const u64 hint = g_next_code_cache_address.exchange(0)) {
             p = mmap(reinterpret_cast<void*>(hint - DYNARMIC_PAGE_SIZE), size, PROT_READ | PROT_WRITE, mode | MAP_FIXED_NOREPLACE, -1, 0);
         }
+        size_t room = 0;
         if (p == MAP_FAILED) {
+            room = BlockOfCode::kRoomAfterCode;
+            size += room;
             p = mmap(nullptr, size, PROT_READ | PROT_WRITE, mode, -1, 0);
         }
         if (p == MAP_FAILED) {
@@ -161,6 +164,7 @@ public:
         }
         NameVma(p, size, "a64:codecache");
         std::memcpy(p, &size, sizeof(size_t));
+        std::memcpy(static_cast<uint8_t*>(p) + sizeof(size_t), &room, sizeof(size_t));
         return static_cast<uint8_t*>(p) + DYNARMIC_PAGE_SIZE;
     }
 
@@ -320,6 +324,16 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
     GenRunCode(rcp);
+}
+
+void* BlockOfCode::RoomAfterCode() const {
+#ifdef _WIN32
+    return nullptr;
+#else
+    size_t room;
+    std::memcpy(&room, main_top - 4096 + sizeof(size_t), sizeof(size_t));  // see CustomXbyakAllocator
+    return room ? main_top + main_max : nullptr;
+#endif
 }
 
 BlockOfCode::~BlockOfCode() {

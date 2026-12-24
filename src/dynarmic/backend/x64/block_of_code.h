@@ -194,6 +194,11 @@ public:
     CodePtr GetCodeBegin() const;
     size_t GetTotalCodeSize() const;
 
+    /// x86Sim: address space right behind a code cache that has no fixed address, mapped (and freed) with it, zeroed: for the
+    /// dispatch tables, whose entries can only name code below them. nullptr: the code cache has a fixed address.
+    static constexpr size_t kRoomAfterCode = 17 << 20;
+    void* RoomAfterCode() const;
+
     /// x86Sim: the main code region (prelude, constant pool, AOT image, live code) whichever region is current.
     /// Shadows Xbyak's getCode(), which follows the current region (top_).
     const u8* getCode() const { return main_top; }
