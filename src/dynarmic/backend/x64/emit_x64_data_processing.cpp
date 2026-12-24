@@ -996,7 +996,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
         if (args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
             const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
-            const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+            const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
             code.lea(result, code.ptr[op1 + args[1].GetImmediateS32()]);
 
@@ -1004,7 +1004,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         } else {
             const Xbyak::Reg op1 = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
             const Xbyak::Reg op2 = ctx.reg_alloc.UseGpr(args[1]).changeBit(bitsize);
-            const Xbyak::Reg result = ctx.reg_alloc.ScratchGpr().changeBit(bitsize);
+            const Xbyak::Reg result = ctx.reg_alloc.ResultGpr().changeBit(bitsize);
 
             code.lea(result, code.ptr[op1 + op2]);
 
@@ -1564,6 +1564,10 @@ void EmitX64::EmitSignExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (!args[0].IsImmediate() && args[0].IsInGpr() && inst->GetArg(0).GetInst()->GetOpcode() == IR::Opcode::A64ReadMemory8) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: the load extended it
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.movzx(result.cvt32(), result.cvt8());
     ctx.reg_alloc.DefineValue(inst, result);
@@ -1571,6 +1575,10 @@ void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendHalfToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (!args[0].IsImmediate() && args[0].IsInGpr() && inst->GetArg(0).GetInst()->GetOpcode() == IR::Opcode::A64ReadMemory16) {
+        ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: the load extended it
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
     code.movzx(result.cvt32(), result.cvt16());
     ctx.reg_alloc.DefineValue(inst, result);
@@ -1588,12 +1596,13 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    if (EmitContext::IsZeroExtended32(inst->GetArg(0)) && args[0].IsInGpr()) {
+    if ((ctx.IsZeroExtended32(inst->GetArg(0)) || inst == ctx.tested_word) && args[0].IsInGpr()) {
         ctx.reg_alloc.DefineValue(inst, args[0]);  // x86Sim: already zero-extended: the same register
         return;
     }
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(args[0]);
-    code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
+    const Xbyak::Reg64 source = ctx.reg_alloc.UseGpr(args[0]);
+    const Xbyak::Reg64 result = ctx.reg_alloc.ResultGpr();
+    code.mov(result.cvt32(), source.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(inst, result);
 }
 

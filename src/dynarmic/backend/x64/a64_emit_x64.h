@@ -142,7 +142,7 @@ public:
         ForceReturn = 2,
         TermFastDispatch = 3,   // terminal_handler_fast_dispatch_hint
         TermPopRSB = 4,
-        FastDispatchTable = 5,  // fast_dispatch_table.data()
+        FastDispatchTable = 5,  // fast_dispatch_table.near
         ObjcHitCounter = 6,
         ObjcMissCounter = 7,
         CallbackThis = 8,       // conf.callbacks
@@ -157,12 +157,10 @@ public:
     /// Emit `mov reg, Imm64(value)` and record a reloc when value is relative to `kind`.
     void EmitMovAbs64(const Xbyak::Reg64& reg, u64 value, RelocKind kind);
     // x86Sim Typing 1: the fast dispatch probe inline (see EmitInlineFastDispatch)
-    void EmitInlineFastDispatchProbe(IR::LocationDescriptor location, bool pc_in_rax, Xbyak::Label& miss);
-    void EmitInlineFastDispatch(IR::LocationDescriptor location, bool pc_in_rax);
+    void EmitNearDispatchProbe(Xbyak::Label& miss);
     void EmitStaticLocationDescriptor(IR::LocationDescriptor location, const Xbyak::Reg64& pc);
     bool block_sets_fpcr = true;  // whether the block being emitted writes FPCR (its exits' FPCR is not its entry's)
-    bool InlineFastDispatch() const;
-    u32 FastDispatchMask() const { return static_cast<u32>(fast_dispatch_table_mask); }
+    bool NearDispatch(IR::LocationDescriptor location) const;
 
 protected:
     const A64::UserConfig conf;
@@ -182,16 +180,23 @@ protected:
     static size_t NextFastDispatchEntries();
     // x86Sim: mapped right after the code cache (a fixed address relative to it, so code that embeds the table's
     // address is identical in processes with the same code cache address: shared AOT image). 16-byte atomic entries.
+    // Before it a small table that the code of indirect jumps reads itself (EmitNearDispatchProbe): what cost most in an
+    // indirect call was not its instructions but the entry of the large table, a cache miss. Entries: the guest PC / 4
+    // (PCs below 16 GB: the dyld cache and what is placed around it) and, in the upper half, how far the code is below
+    // the table; that half 0: empty. The index is PC / 16: functions next to each other share a cache line.
+    static constexpr size_t kNearEntries = 16384;
     struct FastDispatchStorage {
         explicit FastDispatchStorage(BlockOfCode& code);
         ~FastDispatchStorage();
-        FastDispatchEntry* data() const { return table; }
-        FastDispatchEntry* begin() const { return table; }
-        FastDispatchEntry* end() const { return table + size; }
+        FastDispatchEntry* data() const { return reinterpret_cast<FastDispatchEntry*>(near + kNearEntries); }
+        size_t Bytes() const { return kNearEntries * sizeof(u64) + size * sizeof(FastDispatchEntry); }
         size_t size;
-        void fill(const FastDispatchEntry& v) { std::fill(begin(), end(), v); }
-        FastDispatchEntry* table;
+        u64* near;
+        bool mapped;  // by itself, not with the code
     } fast_dispatch_table{code};
+    // An empty entry, a new one each time (GenTerminalHandlers): below 4 GB / 4, where no guest code is. Under the lock
+    u64 NextNearEmpty() { return near_empty = (near_empty + 1) & 0x3FFF'FFFF; }
+    u32 near_empty = 0;
     void ClearFastDispatchTable();
     // x86Sim Perf 14: pinned guest registers (UserConfig::pinned_regs) in r12/r13/r14
     static size_t GuestRegOffset(int guest) {
@@ -205,6 +210,9 @@ protected:
             }
         }
         return std::nullopt;
+    }
+    bool IsPinnedHost(int host) const {
+        return std::any_of(conf.pinned_regs.begin(), conf.pinned_regs.end(), [&](int guest) { return guest >= 0 && PinnedHost(guest)->getIdx() == host; });
     }
     void EmitPinnedStore();
     void EmitPinnedLoad();
@@ -250,10 +258,29 @@ protected:
     void EmitNoRoom(std::shared_ptr<Xbyak::Label> full, std::shared_ptr<Xbyak::Label> go_on, std::optional<IR::LocationDescriptor> target);
     bool IsForward(const IR::Term::LinkBlock& link, IR::LocationDescriptor from) const;
     static constexpr int kJmp = -1, kCall = -2;
+    // The image builder (aot_successors) drops a block's final jump to the block emitted right after it: that one starts
+    // where the jump was. Only there: no thread runs the code yet.
+    struct FinalJump {
+        IR::LocationDescriptor block, target;
+        const u8* start;  // with the padding before it
+        const u8* site;
+        s32 stub;
+        u64 chain_pc;   // the guest PC of the first of the blocks that run into each other up to this one
+        bool after_call;  // the return site of a call
+    };
+    std::optional<FinalJump> final_jump;
+    IR::LocationDescriptor emitting{0};
+    bool JoinFinalJump(const IR::Block& block);
+    std::optional<HostLoc> ResultHint(IR::Block& block, IR::Block::iterator it) const;
+    void RestoreFinalJump(const FinalJump& jump);
+    std::vector<IR::LocationDescriptor> JoinedBefore(IR::LocationDescriptor block);
+    bool RunsIntoNext(const StaticImage::Block& b) const;
     void EmitRel32Link(int op, IR::LocationDescriptor target);  // op: kJmp, kCall or the condition code of a jcc
     void EmitBranch(int cc, const IR::Terminal& then_, const IR::Terminal& else_, IR::LocationDescriptor initial_location, bool is_single_step);
     // the guest PC the terminal goes to is in rax and not stored: the block's last instruction was its SetPC
     bool pc_in_rax = false;
+    void LoadTerminalPC();
+    void StoreTerminalPC();
 
     // x86Sim: finds the compares whose flags nothing reads but the branches and selects right after them
     void FindUnreadFlags(A64EmitContext& ctx);

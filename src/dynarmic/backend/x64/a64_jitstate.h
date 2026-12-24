@@ -96,9 +96,6 @@ struct A64JitState {
     // shared by two threads, and without the lock one thread's STXR could compare against the other's LDXR value)
     alignas(16) std::uint64_t own_excl_value[2]{};
     std::uint64_t own_excl_address = 0;
-    // x86Sim Typing 1: this process's fast dispatch table index mask (apps and daemons differ: Speed 7), for the probe
-    // that block code inlines (shared image code cannot embed it)
-    std::uint32_t fd_mask = 0;
 
     // x86Sim shared translations: guest calls and returns are host calls and returns
     // (A64EmitX64::EmitCallTerminal). rsp of the running RunCode with no guest call on it, and how far calls may push it

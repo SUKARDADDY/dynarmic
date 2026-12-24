@@ -52,10 +52,10 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
     return result;
 }
 
-// x86Sim: a folded access ([base + disp], EmitContext::folded_adds) faulted: its fallback reads the address from base,
-// so base gets + disp first, and the call returns through folded_fixups[base] (sub base, [rsp + 8]; ret 8), which
-// takes it off again. Only folded accesses are fastmem sites with a displacement (the others are [vaddr] or
-// [r13 + vaddr]).
+// x86Sim: a folded access ([base + disp], EmitContext::folded_adds) faulted: its fallback reads the address from one
+// register. That is base, given back by folded_fixups after the call; or, when base is a guest register (pinned), another
+// one with the fallback for it, as the callback may show the guest its registers (a signal handler's, a crash report's).
+// Only folded accesses are fastmem sites with a displacement (the others are [vaddr] or [r13 + vaddr]).
 void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     ZydisDecoder decoder;
     ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -77,9 +77,26 @@ void AxxEmitX64::FoldedFaultAdjust(u64 rip, FakeCall& fc) {
     if (reg < 0 || reg >= 16 || !folded_fixups[reg]) {
         return;
     }
-    fc.adjust_reg = reg;
-    fc.adjust_by = mem->mem.disp.value;
-    fc.fixup_rip = folded_fixups[reg];
+    int address_reg = reg;
+    if (IsPinnedHost(reg)) {
+        for (const auto* fallbacks : {&read_fallbacks, &write_fallbacks}) {
+            for (const auto& [key, fn] : *fallbacks) {
+                if (mcl::bit_cast<u64>(fn) == fc.call_rip) {
+                    const auto [ordered, bitsize, vaddr_idx, value_idx] = key;
+                    address_reg = value_idx == 8 ? 9 : 8;
+                    fc.call_rip = mcl::bit_cast<u64>(fallbacks->at(std::make_tuple(ordered, bitsize, address_reg, value_idx)));
+                    break;
+                }
+            }
+            if (address_reg != reg) {
+                break;
+            }
+        }
+    }
+    fc.address_reg = address_reg;
+    fc.base_reg = reg;
+    fc.disp = mem->mem.disp.value;
+    fc.fixup_rip = folded_fixups[address_reg];
 }
 
 template<std::size_t bitsize, auto callback>
@@ -119,7 +136,7 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
 
     const s32 disp = ctx.FoldedDisp(inst->GetArg(1));
     const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
-    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ScratchGpr().getIdx();
+    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm().getIdx() : ctx.reg_alloc.ResultGpr().getIdx();
 
     const auto wrapped_fn = read_fallbacks[std::make_tuple(ordered, bitsize, vaddr.getIdx(), value_idx)];
 

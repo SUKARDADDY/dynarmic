@@ -35,6 +35,9 @@ public:
     bool IsLocked() const;
     bool IsEmpty() const;
     bool IsLastUse() const;
+    bool HasLaterUses() const;
+    bool IsReferenced() const { return current_references != 0; }
+    void Overwrite();
 
     void SetLastUse();
 
@@ -108,7 +111,7 @@ class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order);
+    explicit RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order, std::vector<HostLoc> pinned = {});
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     void RegisterPseudoOperation(IR::Inst* inst);
@@ -127,6 +130,19 @@ public:
     void DefineValue(IR::Inst* inst, Argument& arg);
 
     void Release(const Xbyak::Reg& reg);
+
+    /// x86Sim: a host register that holds a guest register all the time (not in gpr_order). A read of the guest register
+    /// is DefineValue(inst, reg): UseGpr hands out the register itself, everything else copies. Before the guest register
+    /// is written, FreePinned moves what is still needed of its old value (beyond the arguments of `args`' instruction).
+    void FreePinned(const Xbyak::Reg64& reg);
+    void FreeAllPinned();
+    bool IsIn(const Argument& arg, const Xbyak::Reg64& reg) const;
+    /// The next instruction writes this one's result to the guest register in this host register: a scratch register or
+    /// copy asked for is that one where nothing still needs its old value. Cleared by EndOfAllocScope.
+    std::optional<HostLoc> result_hint;
+    /// ScratchGpr for the result of a single host instruction, which reads its operands before it writes: the hinted
+    /// register even if it is one of them.
+    Xbyak::Reg64 ResultGpr();
 
     Xbyak::Reg64 ScratchGpr();
     Xbyak::Reg64 ScratchGpr(HostLoc desired_location);
@@ -162,6 +178,10 @@ private:
 
     std::vector<HostLoc> gpr_order;
     std::vector<HostLoc> xmm_order;
+    std::vector<HostLoc> pinned;
+    bool IsPinned(HostLoc loc) const;
+    bool TakeResultHint(std::span<const HostLoc> desired_locations);
+    bool in_host_call = false;
     bool* host_call_flag = nullptr;
 
     HostLoc SelectARegister(std::span<const HostLoc> desired_locations) const;
