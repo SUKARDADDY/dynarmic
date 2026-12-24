@@ -2497,6 +2497,31 @@ TEST_CASE("A64: UCVTF keeps every register", "[a64]") {
     }
 }
 
+TEST_CASE("A64: CLREX ends a reservation", "[a64]") {
+    for (const bool clear : {false, true}) {
+        CAPTURE(clear);
+        A64TestEnv env;
+        ExclusiveMonitor monitor{1};
+        A64::UserConfig conf{&env};
+        conf.global_monitor = &monitor;
+        A64::Jit jit{conf};
+        oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+        code.LDXR(X1, X0);
+        if (clear) {
+            code.CLREX();
+        }
+        code.STXR(W2, X3, X0);
+        code.STXR(W4, X3, X0);  // the first one ended it too
+        jit.SetRegister(0, 0x1000);
+        jit.SetRegister(3, 7);
+        jit.SetPC(0);
+        env.ticks_left = env.code_mem.size();
+        jit.Run();
+        REQUIRE(jit.GetRegister(2) == (clear ? 1 : 0));
+        REQUIRE(jit.GetRegister(4) == 1);
+    }
+}
+
 TEST_CASE("A64: SQABS", "[a64]") {
     A64TestEnv env;
     A64::Jit jit{A64::UserConfig{&env}};
