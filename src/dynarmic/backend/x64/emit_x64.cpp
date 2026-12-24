@@ -266,6 +266,16 @@ void EmitX64::StaticImage::Reset() {
     *this = StaticImage{};
 }
 
+void EmitX64::StaticImage::KillAll() {
+    if (!active || all_dead) {
+        return;
+    }
+    std::memset(dead.w, 0xFF, dead.size() * sizeof(u64));
+    live.assign(live.size(), 0);
+    registered = 0;
+    all_dead = true;
+}
+
 void EmitX64::WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub) {
     const u8* const end = reinterpret_cast<const u8*>(site) + 4;
     if (!target_code_ptr || !BlockOfCode::InRel32Reach(end, target_code_ptr)) {
@@ -667,7 +677,7 @@ void EmitX64::ClearCache() {
     lf_map.Clear();
     sl_map.Clear();
     patch_information.clear();
-    static_image.Reset();
+    static_image.KillAll();
 
     PerfMapClear();
 }

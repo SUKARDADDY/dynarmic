@@ -2293,7 +2293,7 @@ void A64EmitX64::ClearCache() {
             __atomic_store_n(&fast_dispatch_table.near[i], empty, __ATOMIC_RELEASE);
         }
     }
-    fastmem_patch_info.clear();
+    fastmem_patch_info.ClearDynamic();  // other threads may still run the image's code
     fastmem_recompile_markers.clear();
     reloc_entries.clear();
     final_jump.reset();

@@ -483,6 +483,7 @@ protected:
         ZeroBits dead;
         ZeroBits live;  // registered in lf_map (static blocks never go into block_descriptors)
         size_t registered = 0;
+        bool all_dead = false;
         void* map = nullptr;
         size_t map_len = 0;
         std::vector<Block> own_blocks;
@@ -497,6 +498,9 @@ protected:
         bool Live(size_t i) const { return (live[i >> 6] >> (i & 63)) & 1; }
         void SetLive(size_t i, bool v) { v ? live[i >> 6] |= u64(1) << (i & 63) : live[i >> 6] &= ~(u64(1) << (i & 63)); }
         std::pair<const Link*, const Link*> Sites(u64 target) const;
+        // For a ClearCache. The image stays: other threads look blocks up in it without the lock (InStaticImage), and run its
+        // code. Its tables were unmapped here, under a thread that read them.
+        void KillAll();
         void Reset();
     } static_image;
     // static sites of target_desc, relinked to target_code_ptr (nullptr: unlinked)
