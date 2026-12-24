@@ -1136,6 +1136,14 @@ std::vector<u64> A64EmitX64::UsedImageDescriptors(u64 lo, u64 hi) {
     return v;
 }
 
+void A64EmitX64::ForgetUsedImageBlocks() {
+    std::unique_lock lock{shared_mutex};
+    // (a block looked up on another thread meanwhile may not be reported next time)
+    if (static_image.active && static_image.live.size()) {
+        madvise(static_image.live.w, static_image.live.size() * sizeof(u64), MADV_DONTNEED);
+    }
+}
+
 size_t A64EmitX64::SavePersistentCache(const std::string& path, const u8 cache_uuid[16], u64 build_id,
                                        u64 cache_lo, u64 cache_hi) {
     return SaveChunk(path, cache_uuid, build_id, cache_lo, cache_hi, kWholeSlab);
@@ -1257,7 +1265,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
     // key on load (not absolute prelude addr). Sites in HostCall gaps are dropped with the scrub.
     std::unordered_map<u64, FastmemPersist> cb_to_key;
     auto index_fb = [&](u8 kind, const auto& map) {
-        for (const auto& [tup, fn] : map) {
+        map.ForEach([&](const auto& tup, void (*fn)()) {
             FastmemPersist k{};
             k.kind = kind;
             k.ordered = static_cast<u8>(std::get<0>(tup));
@@ -1265,7 +1273,7 @@ size_t A64EmitX64::SaveChunk(const std::string& path, const u8 cache_uuid[16], u
             k.vaddr_idx = static_cast<u8>(std::get<2>(tup));
             k.value_idx = static_cast<u8>(std::get<3>(tup));
             cb_to_key.emplace(reinterpret_cast<u64>(fn), k);
-        }
+        });
     };
     index_fb(0, read_fallbacks);
     index_fb(1, write_fallbacks);
@@ -1958,9 +1966,7 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         mix(cache_hi);
         for (const auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
             u64 x = 0;
-            for (const auto& [k, fn] : *m) {
-                x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull;
-            }
+            m->ForEach([&](const auto&, void (*fn)()) { x += reinterpret_cast<u64>(fn) * 0x9E3779B97F4A7C15ull; });
             mix(x);
         }
         char hex[24];
@@ -2137,15 +2143,8 @@ size_t A64EmitX64::LoadPersistentCache(const std::string& path, const u8 cache_u
         const auto key = std::make_tuple(fm.ordered != 0, static_cast<size_t>(fm.bitsize),
                                          static_cast<int>(fm.vaddr_idx), static_cast<int>(fm.value_idx));
         void (*fn)() = nullptr;
-        if (fm.kind == 0) {
-            const auto it = read_fallbacks.find(key);
-            if (it != read_fallbacks.end()) fn = it->second;
-        } else if (fm.kind == 1) {
-            const auto it = write_fallbacks.find(key);
-            if (it != write_fallbacks.end()) fn = it->second;
-        } else if (fm.kind == 2) {
-            const auto it = exclusive_write_fallbacks.find(key);
-            if (it != exclusive_write_fallbacks.end()) fn = it->second;
+        if (fm.vaddr_idx < 16 && fm.value_idx < 16 && std::has_single_bit(fm.bitsize) && fm.bitsize >= 8 && fm.bitsize <= 128) {
+            fn = fm.kind == 0 ? read_fallbacks[key] : fm.kind == 1 ? write_fallbacks[key] : fm.kind == 2 ? exclusive_write_fallbacks[key] : nullptr;
         }
         if (!fn) {
             continue;
@@ -2506,10 +2505,11 @@ void A64EmitX64::PublishStaticIndex(const std::string& idx_path, std::vector<Fas
         std::vector<u32>().swap(own_by_code);
         static_image.pages = h.n_pages ? reinterpret_cast<const u32*>(mb + o_pages) : nullptr;
         std::vector<u32>().swap(static_image.own_pages);
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), std::move(cbs));
+        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), fm.size(), reinterpret_cast<const u64*>(mb + o_cbs));
     } else {
         static_fm_own = std::move(fm);
-        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), static_fm_own.data(), static_fm_own.size(), std::move(cbs));
+        fastmem_patch_info.static_own = std::move(cbs);
+        fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), static_fm_own.data(), static_fm_own.size(), fastmem_patch_info.static_own.data());
     }
     malloc_trim(0);
 }
@@ -2551,9 +2551,7 @@ bool A64EmitX64::MapStaticIndex(const std::string& idx_path, u8* begin) {
     static_image.dead.assign((h.n_blocks + 63) / 64, 0);
     static_image.live.assign((h.n_blocks + 63) / 64, 0);
     static_image.active = true;
-    std::vector<u64> cbs(h.n_cbs);
-    std::memcpy(cbs.data(), mb + o_cbs, h.n_cbs * 8);
-    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, std::move(cbs));
+    fastmem_patch_info.SetStatic(reinterpret_cast<u64>(begin), reinterpret_cast<const FastmemTable::StaticEntry*>(mb + o_fm), h.n_fm, reinterpret_cast<const u64*>(mb + o_cbs));
     return true;
 }
 

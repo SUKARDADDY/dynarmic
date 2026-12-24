@@ -63,7 +63,9 @@ EmitX64::LockFreeBlockMap::Table* EmitX64::LockFreeBlockMap::Alloc(size_t n) {
 }
 
 EmitX64::LockFreeBlockMap::LockFreeBlockMap() {
-    table.store(Alloc(size_t{1} << 14), std::memory_order_release);
+    // x86Sim: 16 KB: a process on the AOT image translates a few hundred blocks of its own, and hashed keys touch every page
+    // of a table (at 1 << 14 entries: 256 KB in each of ~90 processes). It doubles as it fills.
+    table.store(Alloc(size_t{1} << 10), std::memory_order_release);
 }
 
 EmitX64::LockFreeBlockMap::~LockFreeBlockMap() {

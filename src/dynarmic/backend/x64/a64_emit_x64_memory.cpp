@@ -518,14 +518,6 @@ void A64EmitX64::GenPinnedAccessors() {
 }
 
 void A64EmitX64::GenFastmemFallbacks() {
-    for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-        m->reserve(2048);
-    }
-    SCOPE_EXIT {
-        for (auto* m : {&read_fallbacks, &write_fallbacks, &exclusive_write_fallbacks}) {
-            m->shrink_to_fit();
-        }
-    };
     // A thunk is mostly the save and restore of the caller-saved registers: ~50 of its ~60 instructions, position
     // independent, a few variants for ~6,000 thunks in every process. Each is encoded once and copied after that.
     std::map<std::pair<bool, std::optional<HostLoc>>, std::vector<u8>> sequences;
@@ -577,7 +569,7 @@ void A64EmitX64::GenFastmemFallbacks() {
 
             for (int value_idx : idxes) {
                 code.align();
-                read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                read_fallbacks.Set(std::make_tuple(ordered, 128, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                 save_except(HostLocXmmIdx(value_idx));
                 code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -596,7 +588,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 PerfMapRegister(read_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_read_fallback_128");
 
                 code.align();
-                write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                write_fallbacks.Set(std::make_tuple(ordered, 128, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                 save_all();
                 code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                 if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -615,7 +607,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                 PerfMapRegister(write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)], code.getCurr(), "a64_write_fallback_128");
 
                 code.align();
-                exclusive_write_fallbacks[std::make_tuple(ordered, 128, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                exclusive_write_fallbacks.Set(std::make_tuple(ordered, 128, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                 save_except(HostLoc::RAX);
                 code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                 if (value_idx != 1) {
@@ -644,7 +636,7 @@ void A64EmitX64::GenFastmemFallbacks() {
 
                 for (const auto& [bitsize, callback] : read_callbacks) {
                     code.align();
-                    read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    read_fallbacks.Set(std::make_tuple(ordered, bitsize, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                     save_except(HostLocRegIdx(value_idx));
                     code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                     if (vaddr_idx != code.ABI_PARAM2.getIdx()) {
@@ -668,7 +660,7 @@ void A64EmitX64::GenFastmemFallbacks() {
 
                 for (const auto& [bitsize, callback] : write_callbacks) {
                     code.align();
-                    write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    write_fallbacks.Set(std::make_tuple(ordered, bitsize, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                     save_all();
                     code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {
@@ -701,7 +693,7 @@ void A64EmitX64::GenFastmemFallbacks() {
 
                 for (const auto& [bitsize, callback] : exclusive_write_callbacks) {
                     code.align();
-                    exclusive_write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
+                    exclusive_write_fallbacks.Set(std::make_tuple(ordered, bitsize, vaddr_idx, value_idx), code.getCurr<void (*)()>());
                     save_except(HostLoc::RAX);
                     code.call(pinned_store);  // before rdi and rsi, which may be pinned, get the arguments
                     if (vaddr_idx == code.ABI_PARAM3.getIdx() && value_idx == code.ABI_PARAM2.getIdx()) {

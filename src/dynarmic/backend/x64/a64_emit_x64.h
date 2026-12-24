@@ -8,12 +8,11 @@
 #include <atomic>
 
 #include <array>
+#include <bit>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <tuple>
-
-#include <boost/container/flat_map.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
@@ -144,6 +143,7 @@ public:
     CodePtr EmitInterpStub(const void* fn);  // x86Sim: tiered translation (UserConfig::interpret_threshold)
     u64 CheckedRetranslations() const { return checked_retranslations; }
     std::vector<u64> UsedImageDescriptors(u64 lo, u64 hi);  // RAM 2 (Jit::GetUsedImageDescriptors)
+    void ForgetUsedImageBlocks();  // Jit::ForgetUsedImageBlocks
     static std::vector<u64> ReadPersistentDescriptors(const std::string& path, const u8 cache_uuid[16], u64 build_id);
     /// x86Sim Speed 18 (chunked AOT image): when set, Emit appends the block's direct successors (link targets, call
     /// return addresses) here, so a static builder can follow them.
@@ -373,9 +373,44 @@ protected:
     void (*memory_exclusive_write_128)();
     void GenMemory128Accessors();
 
-    // x86Sim Load 1: flat (sorted vector) maps: ~2K fallbacks each, built once per process and only looked up; as
-    // std::map they were ~390 KB of 64-byte nodes in every process's heap (same keys, same sorted iteration order).
-    using FallbackMap = boost::container::flat_map<std::tuple<bool, size_t, int, int>, void (*)()>;
+    // x86Sim: (ordered, bitsize, address register, value register) -> the fallback: ~2K each, made once per process and only
+    // looked up. GenFastmemFallbacks emits those of one (ordered, address register) behind each other, 16-byte aligned: 2
+    // bytes each, from the first one's address (15 KB in all; as sorted vectors they were 190 KB in every process).
+    struct FallbackMap {
+        using Fn = void (*)();
+        using Key = std::tuple<bool, size_t, int, int>;
+        Fn operator[](const Key& key) const {  // null: there is none
+            const u16 at = offsets[Index(key)];
+            return at ? reinterpret_cast<Fn>(groups[Group(key)] + (u64{at} << 4)) : nullptr;
+        }
+        void Set(const Key& key, Fn fn) {
+            const u64 at = reinterpret_cast<u64>(fn);
+            u64& group = groups[Group(key)];
+            if (!group) {
+                group = at - 16;
+            }
+            ASSERT(at > group && (at - group) % 16 == 0 && (at - group) >> 4 <= 0xFFFF);
+            offsets[Index(key)] = static_cast<u16>((at - group) >> 4);
+        }
+        template<typename F>
+        void ForEach(F&& f) const {
+            for (size_t i = 0; i < offsets.size(); i++) {
+                const Key key{i >= kPerOrder, size_t{8} << (i / 256 % 5), static_cast<int>(i / 16 % 16), static_cast<int>(i % 16)};
+                if (const Fn fn = (*this)[key]) {
+                    f(key, fn);
+                }
+            }
+        }
+
+    private:
+        static constexpr size_t kPerOrder = 5 * 16 * 16;
+        static size_t Group(const Key& key) { return std::get<0>(key) * 16 + std::get<2>(key); }
+        static size_t Index(const Key& key) {
+            return std::get<0>(key) * kPerOrder + static_cast<size_t>(std::countr_zero(std::get<1>(key) / 8)) * 256 + std::get<2>(key) * 16 + std::get<3>(key);
+        }
+        std::array<u64, 2 * 16> groups{};
+        std::array<u16, 2 * kPerOrder> offsets{};
+    };
     FallbackMap read_fallbacks;
     FallbackMap write_fallbacks;
     FallbackMap exclusive_write_fallbacks;
