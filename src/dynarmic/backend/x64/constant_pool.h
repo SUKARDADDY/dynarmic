@@ -34,7 +34,9 @@ public:
     size_t TotalBytes() const { return pool.size_bytes(); }
     size_t UsedBytes() const { return insertion_point * align_size; }
     /// Overwrite pool[0..used) and bump insertion_point so later GetConstant won't clobber.
-    void Restore(const u8* data, size_t used_bytes);
+    /// index: later GetConstant finds them too. A process that only runs the image does without: the few of them that its
+    /// own blocks need again go into new slots, for 4 ms and 2 MB less at every process start.
+    void Restore(const u8* data, size_t used_bytes, bool index = true);
     /// x86Sim Speed 18: put the next new constant at this byte offset (never backwards).
     void SetInsertionOffset(size_t bytes) { if (bytes / align_size > insertion_point) insertion_point = bytes / align_size; }
 
@@ -46,7 +48,10 @@ private:
 
     struct ConstantHash {
         std::size_t operator()(const ConstantT& constant) const noexcept {
-            return constant.first ^ std::rotl<u64>(constant.second, 1);
+            // x86Sim: robin_map takes the low bits, which masks and floating point constants have in common: restoring the
+            // 27,000 constants of an image took 5 ms of long probe chains at each process start
+            const u64 x = (constant.first ^ std::rotl<u64>(constant.second, 32)) * 0x9E3779B97F4A7C15ull;
+            return x ^ (x >> 32);
         }
     };
 

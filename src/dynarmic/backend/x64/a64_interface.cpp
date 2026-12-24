@@ -400,7 +400,7 @@ public:
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
-    void InvalidateCacheRange(u64 start_address, size_t length) {
+    void InvalidateCacheRange(u64 start_address, size_t length, bool function_entry = false) {
         const auto end_address = static_cast<u64>(start_address + length - 1);
         const auto range = boost::icl::discrete_interval<u64>::closed(start_address, end_address);
         if (conf.shared_translations) {
@@ -410,7 +410,7 @@ public:
             // per page load), mostly on freshly written code that was never translated: no RSB entry can point there.
             // Bumped after the unlink, still under the lock, so a thread seeing the new gen also sees the unlinked blocks.
             shared->invalidated[shared->invalidations++ % shared->invalidated.size()] = {start_address, end_address};
-            if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range})) {
+            if (emitter.InvalidateCacheRanges(boost::icl::interval_set<u64>{range}, function_entry)) {
                 ++shared->invalidate_gen;
             }
             return;
@@ -596,14 +596,15 @@ public:
     static thread_local Impl* t_running __attribute__((tls_model("initial-exec")));
 
     // x86Sim: tiered translation (shared translations only). This thread's count of how often each block it found
-    // untranslated ran in the interpreter (a block warm on several threads is promoted a little later; no lock).
+    // untranslated (LookupEntrypoint missed) ran in the interpreter (a block warm on several threads is promoted a
+    // little later; no lock).
     // Whether the block at loc runs there this time: not single-stepped, not the inline objc_msgSend, fewer than
     // interpret_threshold runs. At the threshold it is promoted: GetBlock (translating) drops its count.
     bool pretranslating = false;
     bool WantInterpret(IR::LocationDescriptor loc, bool translating) {
         const A64::LocationDescriptor l{loc};
-        if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend || emitter.InStaticImage(loc)) {
-            return false;  // (an AOT image block not registered yet: GetBlock's locked path registers it)
+        if (pretranslating || l.SingleStepping() || l.PC() == conf.inline_objc_msgsend) {
+            return false;
         }
         auto it = interp_counts.find(loc.Value());
         if (it == interp_counts.end()) {
@@ -1112,6 +1113,10 @@ bool Jit::PretranslateCollect(std::uint64_t location_descriptor, std::vector<std
 
 void Jit::BeginChunk(SharedCode& shared, std::uint64_t code_off) {
     shared.emitter.BeginChunk(code_off);
+    // Each thread's L0 cache (GetBlock) goes too: a block that this process ran before was found in it, not translated
+    // again, and missing in its chunk. Those were the loops of dyld and of the memmove: with their other blocks in the
+    // image, which is not linked to live code, a Settings launch went through the dispatcher 9 million times for them.
+    ++shared.invalidate_gen;
 }
 
 std::uint64_t Jit::ChunkCodeEnd(SharedCode& shared) {
@@ -1174,6 +1179,10 @@ void Jit::ClearCache() {
 
 void Jit::InvalidateCacheRange(u64 start_address, size_t length) {
     impl->InvalidateCacheRange(start_address, length);
+}
+
+void Jit::InvalidateFunctionEntry(std::uint64_t start_address, std::size_t length) {
+    impl->InvalidateCacheRange(start_address, length, true);
 }
 
 void Jit::Reset() {

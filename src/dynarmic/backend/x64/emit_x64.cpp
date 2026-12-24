@@ -127,78 +127,6 @@ void EmitX64::LockFreeBlockMap::Set(u64 k, CodePtr c) {
     Insert(t, k, c);
 }
 
-EmitX64::StaticSlotMap::Table* EmitX64::StaticSlotMap::Alloc(size_t n) {
-    void* p = mmap(nullptr, 16 + n * sizeof(u64), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    ASSERT(p != MAP_FAILED);
-    NameVma(p, 16 + n * sizeof(u64), "a64:slmap");
-    Table* t = static_cast<Table*>(p);
-    t->mask = n - 1;
-    return t;
-}
-
-EmitX64::StaticSlotMap::StaticSlotMap() {
-    table.store(Alloc(size_t{1} << 12), std::memory_order_release);
-}
-
-EmitX64::StaticSlotMap::~StaticSlotMap() {
-    Table* t = table.load();
-    munmap(t, 16 + (t->mask + 1) * sizeof(u64));
-}
-
-void EmitX64::StaticSlotMap::Set(u64 k, u32 idx, const u64* descs, size_t stride) {
-    Table* t = table.load(std::memory_order_relaxed);
-    if ((used + 1) * 4 > (t->mask + 1) * 3) {
-        const size_t n = (t->mask + 1) * 2;
-        Table* nt = Alloc(n);
-        used = 0;
-        for (size_t i = 0; i <= t->mask; i++) {
-            const u64 e = t->e[i].load(std::memory_order_relaxed);
-            if (!e || (e & 0x80000000u)) continue;
-            const u64 key = descs[(static_cast<u32>(e & 0x7fffffff) - 1) * stride];
-            for (size_t j = Hash(key) & nt->mask;; j = (j + 1) & nt->mask) {
-                if (!nt->e[j].load(std::memory_order_relaxed)) {
-                    nt->e[j].store(e, std::memory_order_relaxed);
-                    break;
-                }
-            }
-            used++;
-        }
-        table.store(nt, std::memory_order_release);
-        madvise(t, 16 + (t->mask + 1) * sizeof(u64), MADV_DONTNEED);
-        t = nt;
-    }
-    const u64 v = Fp(k) | (idx + 1);
-    for (size_t i = Hash(k) & t->mask;; i = (i + 1) & t->mask) {
-        const u64 e = t->e[i].load(std::memory_order_relaxed);
-        if (e == v) return;
-        if (e == 0) {
-            t->e[i].store(v, std::memory_order_release);
-            used++;
-            return;
-        }
-    }
-}
-
-void EmitX64::StaticSlotMap::Kill(u64 k, u32 idx) {
-    Table* t = table.load(std::memory_order_relaxed);
-    const u64 v = Fp(k) | (idx + 1);
-    for (size_t i = Hash(k) & t->mask;; i = (i + 1) & t->mask) {
-        const u64 e = t->e[i].load(std::memory_order_relaxed);
-        if (e == 0) return;
-        if (e == v) {
-            t->e[i].store(e | 0x80000000u, std::memory_order_release);
-            return;
-        }
-    }
-}
-
-void EmitX64::StaticSlotMap::Clear() {
-    Table* t = table.load(std::memory_order_relaxed);
-    for (size_t i = 0; i <= t->mask; i++) {
-        if (const u64 e = t->e[i].load(std::memory_order_relaxed)) t->e[i].store(e | 0x80000000u, std::memory_order_release);
-    }
-}
-
 void EmitX64::LockFreeBlockMap::Clear() {
     Table* t = table.load(std::memory_order_relaxed);
     for (size_t i = 0; i <= t->mask; i++) {
@@ -211,19 +139,8 @@ std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescr
     if (iter != block_descriptors.end()) {
         return iter->second;
     }
-    if (static_image.active) {
-        const size_t i = static_image.Index(descriptor.Value());
-        if (i < static_image.n_blocks && !static_image.Dead(i)) {
-            const auto& b = static_image.blocks[i];
-            const BlockDescriptor bd{static_image.code_begin + b.off, b.size, 1};
-            if (!static_image.Live(i)) {
-                static_image.SetLive(i, true);
-                sl_map.Set(descriptor.Value(), static_cast<u32>(i), reinterpret_cast<const u64*>(static_image.blocks),
-                           sizeof(StaticImage::Block) / sizeof(u64));
-                static_image.registered++;
-            }
-            return bd;
-        }
+    if (const StaticImage::Block* const b = static_image.Find(descriptor.Value())) {
+        return BlockDescriptor{static_image.code_begin + b->off, b->size, 1};
     }
     return std::nullopt;
 }
@@ -246,8 +163,40 @@ u64 EmitX64::OwnerOf(CodePtr ep) const {
 
 size_t EmitX64::StaticImage::Index(u64 desc) const {
     const Block key{desc, 0, 0};
-    const Block* it = std::lower_bound(blocks, blocks + n_blocks, key, BlockLess);
-    return it != blocks + n_blocks && it->desc == desc ? static_cast<size_t>(it - blocks) : n_blocks;
+    const Block *lo = blocks, *hi = blocks + n_blocks;
+    if (pages) {
+        const u64 p = (Pc(desc) - first_pc) / kPage;  // (a PC below first_pc wraps around)
+        if (p >= n_pages) {
+            return n_blocks;
+        }
+        hi = blocks + pages[p + 1];
+        lo = blocks + pages[p];
+    }
+    const Block* it = std::lower_bound(lo, hi, key, BlockLess);
+    return it != hi && it->desc == desc ? static_cast<size_t>(it - blocks) : n_blocks;
+}
+
+void EmitX64::StaticImage::MakePages() {
+    pages = nullptr;
+    n_pages = 0;
+    if (!n_blocks) {
+        return;
+    }
+    first_pc = Pc(blocks[0].desc) & ~(kPage - 1);
+    const u64 n = (Pc(blocks[n_blocks - 1].desc) - first_pc) / kPage + 1;
+    if (n > (u64(16) << 30) / kPage) {
+        return;  // more than 16 GB (a 64 MB table)
+    }
+    own_pages.resize(n + 1);
+    u64 p = 0;
+    for (size_t i = 0; i < n_blocks; i++) {
+        for (const u64 q = (Pc(blocks[i].desc) - first_pc) / kPage; p <= q; p++) {
+            own_pages[p] = static_cast<u32>(i);
+        }
+    }
+    own_pages[n] = static_cast<u32>(n_blocks);
+    pages = own_pages.data();
+    n_pages = n;
 }
 
 std::pair<const EmitX64::StaticImage::Link*, const EmitX64::StaticImage::Link*> EmitX64::StaticImage::Sites(u64 target) const {
@@ -264,16 +213,6 @@ void EmitX64::StaticImage::Reset() {
         munmap(map, map_len);
     }
     *this = StaticImage{};
-}
-
-void EmitX64::StaticImage::KillAll() {
-    if (!active || all_dead) {
-        return;
-    }
-    std::memset(dead.w, 0xFF, dead.size() * sizeof(u64));
-    live.assign(live.size(), 0);
-    registered = 0;
-    all_dead = true;
 }
 
 void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
@@ -293,6 +232,9 @@ void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR:
         break;
     case PatchInformation::JCC:
         EmitPatchJcc(target_desc, target_code_ptr);
+        break;
+    case PatchInformation::CALL:
+        EmitPatchCall(target_code_ptr);
         break;
     }
 }
@@ -763,9 +705,8 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
 void EmitX64::ClearCache() {
     block_descriptors.clear();
     lf_map.Clear();
-    sl_map.Clear();
     patch_information.clear();
-    static_image.KillAll();
+    static_image.active = false;  // its maps stay: another thread may be looking in them
 
     PerfMapClear();
 }
@@ -783,10 +724,6 @@ void EmitX64::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>
             const size_t i = static_image.Index(descriptor.Value());
             if (i < static_image.n_blocks && !static_image.Dead(i)) {
                 static_image.Kill(i);
-                if (static_image.Live(i)) {
-                    static_image.SetLive(i, false);
-                    sl_map.Kill(descriptor.Value(), static_cast<u32>(i));
-                }
                 known = true;
             }
         }

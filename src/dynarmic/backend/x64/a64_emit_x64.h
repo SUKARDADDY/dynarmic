@@ -165,7 +165,8 @@ public:
     size_t DropLiveTranslations(const std::vector<CodePtr>& pinned);
 
     // x86sim: true when any translated (or static-image) block was found in the ranges
-    bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges);
+    // function_entry: see Jit::InvalidateFunctionEntry
+    bool InvalidateCacheRanges(const boost::icl::interval_set<u64>& ranges, bool function_entry = false);
 
     /// x86Sim Speed 8 (shared translations): GetBlock's FastDispatch probe (one atomic 16-byte read of the entry the
     /// dispatcher would use) and fill (only with the shared mutex held).
@@ -214,13 +215,26 @@ public:
     // x86Sim: return prediction (A64JitState::rsb_codeptrs)
     bool UsesReturnTable(IR::LocationDescriptor location, bool is_single_step) const;
     void EmitReturn(const Xbyak::Reg64& pc, const Xbyak::Reg64& sp);  // jumps out; sp is clobbered
+    // x86Sim: guest calls are host calls, guest returns host returns, so the CPU's own return stack predicts them. A guest
+    // call is `call target - 1`: every block has a `pop rcx` in front of its entry, so rsp is the same in every block. Behind
+    // the call is the return site, a link to the block the guest returns to. Its address is what the call stores in the pair
+    // of its SP, and what a return pushes for its `ret`. Only the pairs decide where a return goes: one that does not match
+    // its call (longjmp, a stack switch) just is not predicted. Whatever leaves by another way than these keeps the return
+    // stack in step where it is cheap: a call that misses calls its handler, a return that misses returns to it.
+    static constexpr u8 kCallEntry = 0x59;  // pop rcx
+    void EmitCallEntry(size_t align);  // aligns, and puts the kCallEntry in front
+    void EmitCallLink(const IR::LocationDescriptor& target, bool check_halt);
+    void EmitReturnSite();
+    bool in_call = false;  // the terminal being emitted is a guest call's (after an A64PushReturn)
+    bool rcx_is_return_site = false;
+    IR::LocationDescriptor return_location{0};
+    Xbyak::Label return_site;
     bool pc_in_rax = false;  // the A64SetPC being emitted ends the block: its value goes to rax, a miss stores it
     int stub_pc = -1;  // host register of the PC an A64StubGuard compared (ZF: it is the linked target)
     bool lr_is_pc = false;  // the A64PushReturn being emitted, or the next one, pushes the constant just written to X30
     std::vector<A64JitState*> threads;  // under shared_mutex
     void AddThread(A64JitState* s);
     void RemoveThread(A64JitState* s);
-    void ForgetReturns(const tsl::robin_set<IR::LocationDescriptor>& locations);
     const void* ReturnMiss() const { return terminal_handler_pop_rsb_hint; }
     u32 FastDispatchMask() const { return static_cast<u32>(fast_dispatch_table_mask); }
 
@@ -314,6 +328,11 @@ protected:
     void GenFastmemFallbacks();
 
     const void* terminal_handler_pop_rsb_hint;  // x86Sim: a return without a prediction: dispatches to X30
+    const void* terminal_handler_return_miss;   // ... in place of a `ret`
+    // x86Sim: guest calls. Unlinked and halted ones find the guest PC they go to behind their return site.
+    const void* terminal_handler_call_unlinked;  // called
+    const void* terminal_handler_call_dispatch;  // called, the guest PC in rax
+    const void* terminal_handler_call_halted;    // the return site in rcx
     const void* terminal_handler_rsb_stale = nullptr;  // drops this thread's pairs (rcx: the new generation), dispatches
     const void* terminal_handler_fast_dispatch_hint = nullptr;
     // x86Sim Load 1: unlinked shared link sites jump here with the guest PC in rax (EmitSharedPatchSite)
@@ -354,19 +373,12 @@ protected:
     u64 fastmem_faults = 0;
     std::map<u64, u64> fault_sites;
     tsl::robin_set<u64> checked_blocks;
-    // x86Sim Perf 1d: the image block containing a host address, without a scan of every block (OnFastmemFault).
-    // The image's blocks are sorted by guest PC and a library's blocks share a slot of the code, so consecutive groups
-    // of kStaticGroup blocks span narrow code ranges: [lo, hi) per group. They come with the mapped .idx (~350 KB for
-    // 11M blocks): built by each process on its first use they read the whole block array (~180 MB), under the emitter
-    // lock. A block containing the address belongs to a group whose range contains it, so only those are scanned.
-    static constexpr size_t kStaticGroup = 256;
-    struct StaticGroup {
-        u32 lo, hi;
-    };
-    const StaticGroup* static_groups = nullptr;  // in the .idx, or own_groups; null: not built yet
-    std::vector<StaticGroup> own_groups;         // without a mapped .idx
-    size_t StaticGroupCount() const { return (static_image.n_blocks + kStaticGroup - 1) / kStaticGroup; }
-    std::vector<StaticGroup> BuildStaticGroups() const;
+    // x86Sim Perf 1d: the image block containing a host address, without a scan of every block (OnFastmemFault): the
+    // image's blocks by offset, in the mapped .idx (4 bytes a block), as built by each process they would read the whole
+    // block array under the emitter lock.
+    const u32* static_by_code = nullptr;  // in the .idx, or own_by_code; null: not built yet
+    std::vector<u32> own_by_code;         // without a mapped .idx
+    std::vector<u32> BlocksByCode() const;
     std::optional<u64> StaticImageBlockAt(u64 off);
     size_t checked_retranslations = 0;
     static constexpr u64 kCheckAfterFaults = 8;
@@ -456,6 +468,8 @@ protected:
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) override;
+    void EmitPatchCall(CodePtr target_code_ptr) override;
+    void EmitPatchRel32(u8 opcode, CodePtr target);
     void AlignPatch(size_t offset, size_t size);  // the bytes [offset, offset + size) from here on will be patched
     static void PatchCode(const void* at, const void* bytes, size_t size);
     static s32 UnlinkedJccRel(const u8* site, const IR::LocationDescriptor& target_desc);
