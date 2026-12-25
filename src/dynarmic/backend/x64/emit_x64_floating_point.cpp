@@ -1462,10 +1462,8 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
 
 void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const auto flags_only = ctx.FlagsOnly(inst);
-    const bool swap = flags_only == HostFlags::FpBA;
-    const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[swap ? 1 : 0]);
-    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[swap ? 0 : 1]);
+    const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
     if (exc_on_qnan) {
@@ -1474,20 +1472,14 @@ void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
         code.ucomiss(reg_a, reg_b);
     }
 
-    if (flags_only) {
-        ctx.reg_alloc.DefineValue(inst, reg_a);  // read by nobody
-        return;
-    }
     const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
     ctx.reg_alloc.DefineValue(inst, nzcv);
 }
 
 void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const auto flags_only = ctx.FlagsOnly(inst);
-    const bool swap = flags_only == HostFlags::FpBA;
-    const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[swap ? 1 : 0]);
-    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[swap ? 0 : 1]);
+    const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(args[0]);
+    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(args[1]);
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
     if (exc_on_qnan) {
@@ -1496,10 +1488,6 @@ void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
         code.ucomisd(reg_a, reg_b);
     }
 
-    if (flags_only) {
-        ctx.reg_alloc.DefineValue(inst, reg_a);  // read by nobody
-        return;
-    }
     const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
     ctx.reg_alloc.DefineValue(inst, nzcv);
 }

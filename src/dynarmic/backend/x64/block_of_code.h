@@ -35,7 +35,6 @@ struct RunCodeCallbacks {
     bool enable_cycle_counting;
     // x86Sim Perf 14: emitted where RunCode returns to its caller (stores pinned guest registers)
     std::function<void(BlockOfCode&)> exit_hook;
-    bool host_call_stack = false;  // x86Sim: guest calls are host calls (A64EmitX64::EmitCallTerminal)
 };
 
 /// x86Sim: the next BlockOfCode is placed at this address when that range is free (shared AOT image).
@@ -83,35 +82,6 @@ public:
     void ReturnFromRunCode(bool mxcsr_already_exited = false);
     /// Code emitter: Returns to dispatcher, forces return to host
     void ForceReturnFromRunCode(bool mxcsr_already_exited = false);
-    /// x86Sim, with host_call_stack: the bytes GenRunCode keeps between rsp and the StackLayout: the outer run's stack base,
-    /// a pad, and an entry no return matches.
-    static constexpr size_t kCallStackHeader = 32;
-    static constexpr size_t kCallStackBytes = 64 * 1024;
-    /// x86Sim: goes on in the page for rarely run code, which has room for bytes; the hot code goes on after EndCold. The
-    /// pages lie between the hot ones: both have to stay in a jump's reach, and an image keeps them together.
-    void BeginCold(size_t bytes);
-    void EndCold();
-    /// Forgets the page in use (the code pointer moved away from it).
-    void ResetCold() { cold_cur = cold_end = nullptr; }
-
-    /// jcc / cmovcc of an x86 condition code (0-15)
-    void JCC(int cc, const Xbyak::Label& label, LabelType type = T_AUTO) {
-        using J = void (BlockOfCode::*)(const Xbyak::Label&, LabelType);
-        using X = BlockOfCode;
-        static constexpr J j[16] = {&X::jo, &X::jno, &X::jb, &X::jae, &X::je, &X::jne, &X::jbe, &X::ja, &X::js, &X::jns, &X::jp, &X::jnp, &X::jl, &X::jge, &X::jle, &X::jg};
-        (this->*j[cc])(label, type);
-    }
-    void CMOVCC(int cc, const Xbyak::Reg& to, const Xbyak::Operand& from) {
-        using C = void (BlockOfCode::*)(const Xbyak::Reg&, const Xbyak::Operand&);
-        using X = BlockOfCode;
-        static constexpr C c[16] = {&X::cmovo, &X::cmovno, &X::cmovb, &X::cmovae, &X::cmove, &X::cmovne, &X::cmovbe, &X::cmova, &X::cmovs, &X::cmovns, &X::cmovp, &X::cmovnp, &X::cmovl, &X::cmovge, &X::cmovle, &X::cmovg};
-        (this->*c[cc])(to, from);
-    }
-
-    bool HostCallStack() const { return cb.host_call_stack; }
-    /// Forgets the guest calls pushed so far.
-    void ResetCallStack() { mov(rsp, qword[r15 + jsi.offsetof_call_stack_base]); }
-
     /// Code emitter: Makes guest MXCSR the current MXCSR
     void SwitchMxcsrOnEntry();
     /// Code emitter: Makes saved host MXCSR the current MXCSR
@@ -193,11 +163,6 @@ public:
 
     CodePtr GetCodeBegin() const;
     size_t GetTotalCodeSize() const;
-
-    /// x86Sim: address space right behind a code cache that has no fixed address, mapped (and freed) with it, zeroed: for the
-    /// dispatch tables, whose entries can only name code below them. nullptr: the code cache has a fixed address.
-    static constexpr size_t kRoomAfterCode = 17 << 20;
-    void* RoomAfterCode() const;
 
     /// x86Sim: the main code region (prelude, constant pool, AOT image, live code) whichever region is current.
     /// Shadows Xbyak's getCode(), which follows the current region (top_).
@@ -290,9 +255,6 @@ private:
     bool overflow_ready = false;  // made executable (SwitchToOverflow)
     bool in_overflow = false;
     const u8* main_end = nullptr;
-    const u8* cold_cur = nullptr;  // BeginCold
-    const u8* cold_end = nullptr;
-    const u8* hot_cur = nullptr;
     const u8* slab_lo = nullptr;  // the overflow slab in use
     const u8* slab_hi = nullptr;
 

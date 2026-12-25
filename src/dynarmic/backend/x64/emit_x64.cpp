@@ -276,20 +276,7 @@ void EmitX64::StaticImage::KillAll() {
     all_dead = true;
 }
 
-void EmitX64::WriteRel32(CodePtr site, CodePtr target_code_ptr, s32 stub) {
-    const u8* const end = reinterpret_cast<const u8*>(site) + 4;
-    if (!target_code_ptr || !BlockOfCode::InRel32Reach(end, target_code_ptr)) {
-        target_code_ptr = reinterpret_cast<const u8*>(site) + stub;
-    }
-    const s32 rel32 = static_cast<s32>(reinterpret_cast<const u8*>(target_code_ptr) - end);
-    s32* const at = reinterpret_cast<s32*>(reinterpret_cast<u64>(site));
-    ASSERT((reinterpret_cast<u64>(at) & 7) <= 4);  // within 8 aligned bytes: the store is atomic
-    if (__atomic_load_n(at, __ATOMIC_RELAXED) != rel32) {  // no store when unchanged: an image's page stays shared
-        __atomic_store_n(at, rel32, __ATOMIC_RELEASE);
-    }
-}
-
-void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, s32 stub) {
+void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     code.SetCodePtr(location);
     switch (kind) {
     case PatchInformation::JG:
@@ -304,11 +291,6 @@ void EmitX64::PatchSite(PatchInformation::Kind kind, CodePtr location, const IR:
     case PatchInformation::MOV_RCX:
         EmitPatchMovRcx(target_code_ptr);
         break;
-    case PatchInformation::REL32:
-        WriteRel32(location, target_code_ptr, stub);
-        break;
-    case PatchInformation::JOINED:
-        break;
     }
 }
 
@@ -322,7 +304,7 @@ void EmitX64::PatchStaticSites(const IR::LocationDescriptor& target_desc, CodePt
     }
     const auto [lo, hi] = static_image.Sites(target_desc.Value());
     for (const auto* l = lo; l != hi; l++) {
-        PatchSite(l->Kind(), static_image.code_begin + l->site_off, target_desc, target_code_ptr, l->Stub());
+        PatchSite(static_cast<PatchInformation::Kind>(l->kind), static_image.code_begin + l->site_off, target_desc, target_code_ptr);
     }
 }
 
@@ -357,6 +339,13 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
 
     code.mov(loc_desc_reg, target.Value());
 
+    if (atomic_patch_sites) {
+        // the imm64 of `mov rcx, imm64` (bytes 2-9) must be 8-byte aligned
+        const size_t misalign = (reinterpret_cast<uintptr_t>(code.getCurr()) + 2) & 7;
+        if (misalign) {
+            code.nop(8 - misalign);
+        }
+    }
     patch_information.Add(target, PatchInformation::MOV_RCX, code.getCurr());
     EmitPatchMovRcx(target_code_ptr);
 
@@ -487,10 +476,6 @@ void EmitX64::EmitGetNZCVFromOp(EmitContext& ctx, IR::Inst* inst) {
     const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
     const Xbyak::Reg value = ctx.reg_alloc.UseGpr(args[0]).changeBit(bitsize);
     code.test(value, value);
-    if (ctx.FlagsOnly(inst)) {
-        ctx.reg_alloc.DefineValue(inst, value);  // read by nobody
-        return;
-    }
     code.lahf();
     code.mov(al, 0);
     ctx.reg_alloc.DefineValue(inst, nzcv);
@@ -549,58 +534,25 @@ void EmitX64::EmitAddCycles(size_t cycles) {
     code.sub(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], static_cast<u32>(cycles));
 }
 
-int EmitX64::HostCC(IR::Cond cond, HostFlags kind) {
-    enum : int { O, NO, B, AE, E, NE, BE, A, S, NS, P, NP, L, GE, LE, G };
-    if (kind == HostFlags::FpAB || kind == HostFlags::FpBA) {
-        // less: N; equal: ZC; greater: C; unordered: CV. ucomis: less CF, equal ZF, greater none, unordered ZF PF CF.
-        const bool ab = kind == HostFlags::FpAB;
-        switch (cond) {
-        case IR::Cond::EQ: return kFpEqual;
-        case IR::Cond::NE: return kFpNotEqual;
-        case IR::Cond::VS: return P;
-        case IR::Cond::VC: return NP;
-        case IR::Cond::GT: return ab ? A : -1;
-        case IR::Cond::LE: return ab ? BE : -1;
-        case IR::Cond::GE: return ab ? AE : -1;
-        case IR::Cond::LT: return ab ? B : -1;
-        case IR::Cond::MI:
-        case IR::Cond::CC: return ab ? -1 : A;
-        case IR::Cond::PL:
-        case IR::Cond::CS: return ab ? -1 : BE;
-        case IR::Cond::HI: return ab ? -1 : B;
-        case IR::Cond::LS: return ab ? -1 : AE;
-        default: return -1;
-        }
-    }
-    const bool sub = kind == HostFlags::Sub;
-    switch (cond) {
-    case IR::Cond::EQ: return E;
-    case IR::Cond::NE: return NE;
-    case IR::Cond::CS: return sub ? AE : B;
-    case IR::Cond::CC: return sub ? B : AE;
-    case IR::Cond::MI: return S;
-    case IR::Cond::PL: return NS;
-    case IR::Cond::VS: return O;
-    case IR::Cond::VC: return NO;
-    case IR::Cond::HI: return sub ? A : -1;  // Arm: C and Z together, no host condition: from the stored NZCV
-    case IR::Cond::LS: return sub ? BE : -1;
-    case IR::Cond::GE: return GE;
-    case IR::Cond::LT: return L;
-    case IR::Cond::GT: return G;
-    case IR::Cond::LE: return LE;
-    default: return -1;
-    }
-}
+Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
+    Xbyak::Label pass;
 
-int EmitX64::EmitHostCond(IR::Cond cond) {
     if (host_flags_hold_nzcv) {
-        if (const int cc = HostCC(cond, host_flags_kind); cc >= 0) {
-            return cc;
-        }
-        if (host_flags_kind == HostFlags::Arm && (cond == IR::Cond::HI || cond == IR::Cond::LS)) {
-            code.cmc();
-            host_flags_hold_nzcv = false;
-            return HostCC(cond, HostFlags::Sub);
+        // x86Sim Perf 21: CF is the guest's C here (subtractions inverted it before capturing), ZF/SF/OF are Z/N/V
+        switch (cond) {
+        case IR::Cond::EQ: code.jz(pass); return pass;
+        case IR::Cond::NE: code.jnz(pass); return pass;
+        case IR::Cond::CS: code.jc(pass); return pass;
+        case IR::Cond::CC: code.jnc(pass); return pass;
+        case IR::Cond::MI: code.js(pass); return pass;
+        case IR::Cond::PL: code.jns(pass); return pass;
+        case IR::Cond::VS: code.jo(pass); return pass;
+        case IR::Cond::VC: code.jno(pass); return pass;
+        case IR::Cond::GE: code.jge(pass); return pass;
+        case IR::Cond::LT: code.jl(pass); return pass;
+        case IR::Cond::GT: code.jg(pass); return pass;
+        case IR::Cond::LE: code.jle(pass); return pass;
+        default: break;  // HI/LS (C and Z together): from the stored NZCV below
         }
     }
 
@@ -609,25 +561,57 @@ int EmitX64::EmitHostCond(IR::Cond cond) {
     } else {
         code.mov(eax, dword[r15 + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
     }
-    code.LoadRequiredFlagsForCondFromRax(cond);  // HI / LS: C inverted, as after a sub
-    return HostCC(cond, cond == IR::Cond::HI || cond == IR::Cond::LS ? HostFlags::Sub : HostFlags::Arm);
-}
 
-Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
-    Xbyak::Label pass;
-    const int cc = EmitHostCond(cond);
-    ASSERT_MSG(cc >= 0, "Unknown cond {}", static_cast<size_t>(cond));
-    if (cc == kFpEqual) {
-        Xbyak::Label unordered;
-        code.jp(unordered);
-        code.je(pass);
-        code.L(unordered);
-    } else if (cc == kFpNotEqual) {
-        code.jp(pass);
-        code.jne(pass);
-    } else {
-        code.JCC(cc, pass);
+    code.LoadRequiredFlagsForCondFromRax(cond);
+
+    switch (cond) {
+    case IR::Cond::EQ:
+        code.jz(pass);
+        break;
+    case IR::Cond::NE:
+        code.jnz(pass);
+        break;
+    case IR::Cond::CS:
+        code.jc(pass);
+        break;
+    case IR::Cond::CC:
+        code.jnc(pass);
+        break;
+    case IR::Cond::MI:
+        code.js(pass);
+        break;
+    case IR::Cond::PL:
+        code.jns(pass);
+        break;
+    case IR::Cond::VS:
+        code.jo(pass);
+        break;
+    case IR::Cond::VC:
+        code.jno(pass);
+        break;
+    case IR::Cond::HI:
+        code.ja(pass);
+        break;
+    case IR::Cond::LS:
+        code.jna(pass);
+        break;
+    case IR::Cond::GE:
+        code.jge(pass);
+        break;
+    case IR::Cond::LT:
+        code.jl(pass);
+        break;
+    case IR::Cond::GT:
+        code.jg(pass);
+        break;
+    case IR::Cond::LE:
+        code.jle(pass);
+        break;
+    default:
+        ASSERT_MSG(false, "Unknown cond {}", static_cast<size_t>(cond));
+        break;
     }
+
     return pass;
 }
 
@@ -656,13 +640,16 @@ void EmitX64::EmitTerminal(const IR::Terminal& terminal, IR::LocationDescriptor 
 
 void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
     const CodePtr save_code_ptr = code.getCurr();
-    patch_information.ForEachSite(target_desc, [&](PatchInformation::Kind kind, CodePtr location, s32 stub) {
-        PatchSite(kind, location, target_desc, target_code_ptr, stub);
+    patching = true;
+
+    patch_information.ForEachSite(target_desc, [&](PatchInformation::Kind kind, CodePtr location) {
+        PatchSite(kind, location, target_desc, target_code_ptr);
     });
     if (static_image.active) {
         PatchStaticSites(target_desc, target_code_ptr);
     }
 
+    patching = false;
     code.SetCodePtr(save_code_ptr);
 }
 

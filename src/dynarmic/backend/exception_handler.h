@@ -34,11 +34,11 @@ namespace Dynarmic::Backend {
 struct FakeCall {
     u64 call_rip;
     u64 ret_rip;
-    // x86Sim: a folded [base + disp] access, whose fallback reads the address from one register: address_reg (Xbyak index;
-    // -1: none) gets base_reg + disp for the call, which returns through fixup_rip: it puts address_reg's value back
-    int address_reg = -1;
-    int base_reg = -1;
-    s64 disp = 0;
+    // x86Sim: a folded [base + disp] access, whose fallback reads the address from base: before the call add adjust_by
+    // to this GPR (Xbyak index; -1: none) and push adjust_by, ret_rip and fixup_rip (the call returns to the fixup,
+    // which subtracts the pushed adjust_by from the register and returns to ret_rip, dropping it)
+    int adjust_reg = -1;
+    s64 adjust_by = 0;
     u64 fixup_rip = 0;
 };
 #elif defined(MCL_ARCHITECTURE_ARM64)

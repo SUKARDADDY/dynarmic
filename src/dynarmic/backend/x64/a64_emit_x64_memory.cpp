@@ -187,7 +187,7 @@ void A64EmitX64::FoldAddresses(A64EmitContext& ctx) {
 }
 
 // x86Sim: see FoldedFaultAdjust. Entered by the fallback's ret with [rsp] = the access's resume rip and
-// [rsp + 8] = what the register held that the fault handler put the address in.
+// [rsp + 8] = the displacement the fault handler added to the base register.
 void A64EmitX64::GenFoldedFixups() {
     for (int i = 0; i < 16; i++) {
         if (i == 4 || i == 15) {  // rsp, r15 (the JitState) never hold an address
@@ -195,7 +195,7 @@ void A64EmitX64::GenFoldedFixups() {
         }
         code.align();
         folded_fixups[i] = code.getCurr<u64>();
-        code.mov(Xbyak::Reg64{i}, code.qword[rsp + 8]);
+        code.sub(Xbyak::Reg64{i}, code.qword[rsp + 8]);
         code.ret(8);
     }
 }

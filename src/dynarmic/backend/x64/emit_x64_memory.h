@@ -400,9 +400,7 @@ void EmitExclusiveUnlock(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64
 
 template<typename UserConfig>
 void EmitExclusiveSlotPointer(BlockOfCode& code, const UserConfig& conf, Xbyak::Reg64 reg, bool value) {
-    if (SharedTranslations(conf) && conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
-        code.lea(reg, ptr[r15 + (value ? JSO(own_excl_value) : JSO(own_excl_address))]);
-    } else if (SharedTranslations(conf)) {
+    if (SharedTranslations(conf)) {
         code.mov(reg, qword[r15 + (value ? JSO(excl_value_ptr) : JSO(excl_address_ptr))]);
     } else if (value) {
         code.mov(reg, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));

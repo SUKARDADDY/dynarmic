@@ -22,13 +22,7 @@ struct JitStateInfo {
             , offsetof_cpsr_nzcv(offsetof(JitStateType, cpsr_nzcv) - bias)
             , offsetof_fpsr_exc(offsetof(JitStateType, fpsr_exc) - bias)
             , offsetof_fpsr_qc(offsetof(JitStateType, fpsr_qc) - bias)
-            , offsetof_halt_reason(offsetof(JitStateType, halt_reason) - bias) {
-        if constexpr (requires { &JitStateType::spill; }) {
-            offsetof_spill = offsetof(JitStateType, spill) - bias;
-            offsetof_call_stack_base = offsetof(JitStateType, call_stack_base) - bias;
-            offsetof_call_stack_limit = offsetof(JitStateType, call_stack_limit) - bias;
-        }
-    }
+            , offsetof_halt_reason(offsetof(JitStateType, halt_reason) - bias) {}
 
     const size_t r15_bias;
     const size_t offsetof_guest_MXCSR;
@@ -41,9 +35,6 @@ struct JitStateInfo {
     const size_t offsetof_fpsr_exc;
     const size_t offsetof_fpsr_qc;
     const size_t offsetof_halt_reason;
-    size_t offsetof_spill = 0;
-    size_t offsetof_call_stack_base = 0;
-    size_t offsetof_call_stack_limit = 0;
 };
 
 }  // namespace Dynarmic::Backend::X64
