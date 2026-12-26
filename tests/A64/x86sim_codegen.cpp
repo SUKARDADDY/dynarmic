@@ -375,6 +375,31 @@ TEST_CASE("x86Sim: flags that a function returns after it branched on them, and 
     }
 }
 
+TEST_CASE("x86Sim: a compare before an early return is stored only where a caller may read it", "[a64][x86sim]") {
+    for (const bool checked : {false, true}) {
+        Phone phone;
+        phone.env.code = {
+            0x94000002,  // bl f
+            kSvc,
+            0xF100041F,  // f: cmp x0, #1, as swift_retain begins
+            0x5400006B,  // b.lt +12
+            0xF9400001,  // ldr x1, [x0]
+            0xF100003F,  // cmp x1, #0
+            0xD65F03C0,  // ret
+        };
+        if (checked) {
+            phone.conf.no_flags_returned[0] = {kCode, kCode + phone.env.code.size() * 4};
+        }
+        phone.Start();
+        phone.jit->SetRegister(0, 0);
+        phone.jit->SetPstate(0x30000000);
+        phone.Run(kCode);
+        CAPTURE(checked);
+        CHECK(phone.env.accesses.empty());
+        CHECK(phone.jit->GetPstate() == (checked ? 0x30000000 : Compare(0, 1) << 28));
+    }
+}
+
 TEST_CASE("x86Sim: mrs nzcv after msr nzcv has the four flags only", "[a64][x86sim]") {
     Phone phone;
     phone.env.code = {0xD51B4209, 0xD53B4200, kSvc};  // msr nzcv, x9; mrs x0, nzcv
