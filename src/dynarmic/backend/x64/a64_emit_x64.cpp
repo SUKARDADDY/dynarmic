@@ -848,6 +848,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
         }
     }
 
+    // Two addresses for every call of a process: the thread's own dispatch table nearly always has them.
     const auto go_on_at = [&](u64* counter, u64 pc) {
         if (counter) {
             EmitMovAbs64(rbx, reinterpret_cast<u64>(counter), RelocKind::ObjcMissCounter);
@@ -855,12 +856,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::EmitInlineObjCMsgSend(IR::LocationDescri
             code.inc(qword[rbx]);
         }
         code.mov(rax, pc);
-        code.mov(qword[r15 + JSO(pc)], rax);
-        if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
-            code.jmp(terminal_handler_fast_dispatch_hint);
-        } else {
-            code.ReturnFromRunCode();
-        }
+        code.jmp(terminal_handler_store_pc_dispatch);
     };
     code.L(miss_path);
     StoreGuestX(15, rdx);
